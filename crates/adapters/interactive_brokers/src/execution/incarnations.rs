@@ -720,9 +720,8 @@ impl InteractiveBrokersExecutionClient {
             group.parent.clone()
         };
 
-        let resolved = provider.resolve_instrument_id_for_contract(&data.contract)?;
         anyhow::ensure!(
-            resolved == parent.instrument_id,
+            provider.contract_matches_instrument(&data.contract, parent.instrument_id)?,
             "IB shared order reference {parent_id} has conflicting instruments"
         );
         let primary_id = orders

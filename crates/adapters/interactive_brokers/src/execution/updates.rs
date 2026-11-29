@@ -1397,10 +1397,11 @@ impl InteractiveBrokersExecutionClient {
                     if let OrderCorrelation::Tracked { context, .. }
                     | OrderCorrelation::Duplicate { context, .. } = &correlation
                     {
-                        let resolved = instrument_provider
-                            .resolve_instrument_id_for_contract(&order_data.contract)?;
                         anyhow::ensure!(
-                            resolved == context.instrument_id,
+                            instrument_provider.contract_matches_instrument(
+                                &order_data.contract,
+                                context.instrument_id
+                            )?,
                             "IB order reference has conflicting instrument identity"
                         );
                     }

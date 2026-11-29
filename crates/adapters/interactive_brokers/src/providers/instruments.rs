@@ -15,7 +15,9 @@
 
 //! Interactive Brokers instrument provider implementation.
 
-use std::{collections::HashMap, fs, path::Path, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    cmp::Reverse, collections::HashMap, fs, path::Path, str::FromStr, sync::Arc, time::Duration,
+};
 
 use anyhow::Context;
 use dashmap::DashMap;
@@ -102,6 +104,8 @@ pub struct InteractiveBrokersInstrumentProvider {
     symbology: Symbology,
     /// Cache mapping contract IDs to instrument IDs.
     contract_id_to_instrument_id: Arc<DashMap<i32, InstrumentId>>,
+    /// Cache mapping contract IDs to every instrument ID they loaded under.
+    contract_id_to_instrument_ids: Arc<DashMap<i32, Vec<InstrumentId>>>,
     /// Cache mapping instrument IDs to instruments.
     instruments: Arc<DashMap<InstrumentId, InstrumentAny>>,
     /// Cache mapping instrument IDs to contract details.
@@ -112,6 +116,14 @@ pub struct InteractiveBrokersInstrumentProvider {
     price_magnifiers: Arc<DashMap<InstrumentId, i32>>,
     /// Guards startup loading and records whether every configured input resolved.
     startup_initialized: Arc<tokio::sync::Mutex<bool>>,
+}
+
+// Returns a BAG combo leg's ratio, signed by its action.
+fn combo_leg_ratio(combo_leg: &ibapi::contracts::ComboLeg) -> anyhow::Result<i32> {
+    Ok(IbAction::from_str(combo_leg.action.as_str())
+        .context("Invalid BAG combo leg action")?
+        .signed_multiplier()
+        * combo_leg.ratio)
 }
 
 trait StartupInstrumentLoader {
@@ -169,6 +181,7 @@ impl InteractiveBrokersInstrumentProvider {
             config,
             symbology,
             contract_id_to_instrument_id: Arc::new(DashMap::new()),
+            contract_id_to_instrument_ids: Arc::new(DashMap::new()),
             instruments: Arc::new(DashMap::new()),
             contract_details: Arc::new(DashMap::new()),
             contracts: Arc::new(DashMap::new()),
@@ -380,6 +393,16 @@ impl InteractiveBrokersInstrumentProvider {
             return Venue::from(self.resolve_stock_exchange_from_contract(contract).as_str());
         }
 
+        self.contract_venue(contract, contract_details)
+    }
+
+    // Returns the venue the contract names under the provider config, without the cached venues
+    // `determine_venue` also consults for stocks.
+    fn contract_venue(
+        &self,
+        contract: &Contract,
+        contract_details: Option<&ibapi::contracts::ContractDetails>,
+    ) -> Venue {
         let valid_exchanges = contract_details.map(|details| details.valid_exchanges.join(","));
         let venue_str = determine_venue_from_contract(
             contract,
@@ -516,17 +539,122 @@ impl InteractiveBrokersInstrumentProvider {
         self.symbology.instrument_id(contract, Some(venue))
     }
 
+    /// Returns whether an IB contract is the one cached for an instrument ID, resolves to it, or,
+    /// for a BAG, carries the legs of that spread.
+    ///
+    /// One IB contract can load under several instrument IDs, such as a COMEX future under its
+    /// COMEX and GLBX IDs, and it matches each of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The contract cannot be converted to an instrument ID.
+    /// - A BAG leg action or the spread ID is invalid.
+    pub(crate) fn contract_matches_instrument(
+        &self,
+        contract: &Contract,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<bool> {
+        if contract.contract_id != 0
+            && self
+                .contracts
+                .get(&instrument_id)
+                .is_some_and(|cached| cached.contract_id == contract.contract_id)
+        {
+            return Ok(true);
+        }
+
+        if !contract.combo_legs.is_empty() && is_spread_instrument_id(&instrument_id) {
+            return self.bag_matches_spread(contract, instrument_id);
+        }
+
+        Ok(self.resolve_instrument_id_for_contract(contract)? == instrument_id)
+    }
+
+    // Returns whether a BAG's legs are the contracts and signed ratios of a spread's legs, under
+    // whichever IDs the spread names them by.
+    fn bag_matches_spread(
+        &self,
+        contract: &Contract,
+        spread_instrument_id: InstrumentId,
+    ) -> anyhow::Result<bool> {
+        let spread_legs = parse_spread_instrument_id_to_legs(&spread_instrument_id)?;
+
+        if spread_legs.len() != contract.combo_legs.len() {
+            return Ok(false);
+        }
+
+        for combo_leg in &contract.combo_legs {
+            let ratio = combo_leg_ratio(combo_leg)?;
+            let matched = spread_legs.iter().any(|(leg_id, leg_ratio)| {
+                *leg_ratio == ratio
+                    && self
+                        .contracts
+                        .get(leg_id)
+                        .is_some_and(|cached| cached.contract_id == combo_leg.contract_id)
+            });
+
+            if !matched {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
+    }
+
     fn resolve_spread_instrument_id_for_contract(
         &self,
         contract: &Contract,
     ) -> anyhow::Result<InstrumentId> {
-        let spread_instrument_id = self.spread_instrument_id_for_contract(contract)?;
+        let owner_spread_id = self.spread_instrument_id_for_contract(contract);
 
-        if self.find(&spread_instrument_id).is_none() {
-            anyhow::bail!("Resolved BAG spread {spread_instrument_id} is not cached");
+        if let Ok(spread_instrument_id) = &owner_spread_id
+            && self.find(spread_instrument_id).is_some()
+        {
+            return Ok(*spread_instrument_id);
         }
 
-        Ok(spread_instrument_id)
+        // A spread can load under other IDs of its legs, such as a GLBX spread of COMEX futures,
+        // so its legs' owners can name another spread, or mix venues and name none.
+        // Its legs share one venue, so each venue every leg loaded under names one candidate, and
+        // trying them in venue order keeps the choice deterministic.
+        let leg_instrument_ids: Vec<Vec<InstrumentId>> = contract
+            .combo_legs
+            .iter()
+            .map(|combo_leg| {
+                self.contract_id_to_instrument_ids
+                    .get(&combo_leg.contract_id)
+                    .map_or_else(Vec::new, |instrument_ids| instrument_ids.clone())
+            })
+            .collect();
+        let mut venues: Vec<Venue> = leg_instrument_ids
+            .first()
+            .map_or_else(Vec::new, |instrument_ids| {
+                instrument_ids.iter().map(|id| id.venue).collect()
+            });
+        venues.sort();
+        venues.dedup();
+
+        for venue in venues {
+            let mut leg_tuples = Vec::with_capacity(contract.combo_legs.len());
+
+            for (combo_leg, instrument_ids) in contract.combo_legs.iter().zip(&leg_instrument_ids) {
+                if let Some(leg_instrument_id) = instrument_ids.iter().find(|id| id.venue == venue)
+                {
+                    leg_tuples.push((*leg_instrument_id, combo_leg_ratio(combo_leg)?));
+                }
+            }
+
+            if leg_tuples.len() == contract.combo_legs.len()
+                && let Ok(candidate_id) = create_spread_instrument_id(&leg_tuples)
+                && self.find(&candidate_id).is_some()
+            {
+                return Ok(candidate_id);
+            }
+        }
+
+        let spread_instrument_id = owner_spread_id?;
+        anyhow::bail!("Resolved BAG spread {spread_instrument_id} is not cached")
     }
 
     /// Returns the spread instrument ID of a BAG contract from its cached leg instruments.
@@ -555,12 +683,7 @@ impl InteractiveBrokersInstrumentProvider {
                     )
                 })?;
 
-            let ratio = IbAction::from_str(combo_leg.action.as_str())
-                .context("Invalid BAG combo leg action")?
-                .signed_multiplier()
-                * combo_leg.ratio;
-
-            leg_tuples.push((leg_instrument_id, ratio));
+            leg_tuples.push((leg_instrument_id, combo_leg_ratio(combo_leg)?));
         }
 
         create_spread_instrument_id(&leg_tuples)
@@ -1718,26 +1841,16 @@ impl InteractiveBrokersInstrumentProvider {
         }
 
         if let Some(details) = details {
-            let contract_id = details.contract.contract_id;
             self.contracts
                 .insert(instrument_id, details.contract.clone());
             self.contract_details.insert(instrument_id, details.clone());
-
-            if contract_id != 0 {
-                self.contract_id_to_instrument_id
-                    .insert(contract_id, instrument_id);
-            }
-
+            self.map_contract_id(&details.contract, Some(&details), instrument_id);
             self.price_magnifiers.insert(
                 instrument_id,
                 normalize_price_magnifier(details.price_magnifier),
             );
         } else if let Some(contract) = contract {
-            if contract.contract_id != 0 {
-                self.contract_id_to_instrument_id
-                    .insert(contract.contract_id, instrument_id);
-            }
-
+            self.map_contract_id(&contract, None, instrument_id);
             self.contracts.insert(instrument_id, contract);
         }
 
@@ -1747,6 +1860,40 @@ impl InteractiveBrokersInstrumentProvider {
         }
 
         should_update
+    }
+
+    // The ID on the venue the contract names owns the contract ID entry, and among other IDs the
+    // largest does, as when startup loads the IDs in sorted order, so the owner does not depend
+    // on load order.
+    fn map_contract_id(
+        &self,
+        contract: &Contract,
+        details: Option<&ibapi::contracts::ContractDetails>,
+        instrument_id: InstrumentId,
+    ) {
+        if contract.contract_id == 0 {
+            return;
+        }
+
+        let venue = self.contract_venue(contract, details);
+        let rank = |id: InstrumentId| (id.venue != venue, Reverse(id));
+        self.contract_id_to_instrument_id
+            .entry(contract.contract_id)
+            .and_modify(|mapped| {
+                if rank(instrument_id) < rank(*mapped) {
+                    *mapped = instrument_id;
+                }
+            })
+            .or_insert(instrument_id);
+
+        let mut instrument_ids = self
+            .contract_id_to_instrument_ids
+            .entry(contract.contract_id)
+            .or_default();
+
+        if !instrument_ids.contains(&instrument_id) {
+            instrument_ids.push(instrument_id);
+        }
     }
 
     fn passes_filter_callable(&self, instrument: &InstrumentAny) -> anyhow::Result<bool> {
@@ -2346,40 +2493,36 @@ impl InteractiveBrokersInstrumentProvider {
             let leg_contract_id = leg_details.contract.contract_id;
 
             // Check if leg is already cached
-            let leg_instrument_id =
-                if let Some(cached_id) = self.contract_id_to_instrument_id.get(&leg_contract_id) {
-                    *cached_id.value()
-                } else {
-                    // Load the leg instrument
-                    let leg_venue = self.determine_venue(&leg_details.contract, Some(leg_details));
-                    let leg_instrument_id = self
-                        .symbology
-                        .instrument_id(&leg_details.contract, Some(leg_venue))
-                        .context("Failed to convert leg contract to instrument ID")?;
+            let leg_instrument_id = if let Some(cached_id) =
+                self.contract_id_to_instrument_id.get(&leg_contract_id)
+            {
+                *cached_id.value()
+            } else {
+                // Load the leg instrument
+                let leg_venue = self.determine_venue(&leg_details.contract, Some(leg_details));
+                let leg_instrument_id = self
+                    .symbology
+                    .instrument_id(&leg_details.contract, Some(leg_venue))
+                    .context("Failed to convert leg contract to instrument ID")?;
 
-                    // Parse and cache the leg instrument
-                    let leg_instrument = self
-                        .parse_contract_detail(leg_details, leg_instrument_id)
-                        .context("Failed to parse leg instrument")?;
+                // Parse and cache the leg instrument
+                let leg_instrument = self
+                    .parse_contract_detail(leg_details, leg_instrument_id)
+                    .context("Failed to parse leg instrument")?;
 
-                    self.instruments.insert(leg_instrument_id, leg_instrument);
-                    self.contract_details
-                        .insert(leg_instrument_id, leg_details.clone());
-                    self.contracts
-                        .insert(leg_instrument_id, leg_details.contract.clone());
-                    self.contract_id_to_instrument_id
-                        .insert(leg_contract_id, leg_instrument_id);
-                    self.price_magnifiers
-                        .insert(leg_instrument_id, leg_details.price_magnifier);
+                self.instruments.insert(leg_instrument_id, leg_instrument);
+                self.contract_details
+                    .insert(leg_instrument_id, leg_details.clone());
+                self.contracts
+                    .insert(leg_instrument_id, leg_details.contract.clone());
+                self.map_contract_id(&leg_details.contract, Some(leg_details), leg_instrument_id);
+                self.price_magnifiers
+                    .insert(leg_instrument_id, leg_details.price_magnifier);
 
-                    leg_instrument_id
-                };
+                leg_instrument_id
+            };
 
-            // Determine ratio (positive for BUY, negative for SELL)
-            let ratio = IbAction::from_str(combo_leg.action.as_str())
-                .context("Invalid combo leg action")?
-                .signed_multiplier()
-                * combo_leg.ratio;
+            let ratio = combo_leg_ratio(combo_leg)?;
 
             // Get the contract details for this leg (should be cached now)
             let leg_details_clone = self
@@ -2587,12 +2730,7 @@ impl InteractiveBrokersInstrumentProvider {
                             && let Ok(mut contract) = parse_contract_from_json(contract_json)
                         {
                             trim_last_trade_date(&mut contract);
-
-                            if contract.contract_id != 0 {
-                                self.contract_id_to_instrument_id
-                                    .insert(contract.contract_id, instrument_id);
-                            }
-
+                            self.map_contract_id(&contract, None, instrument_id);
                             self.contracts.insert(instrument_id, contract);
                         }
 
@@ -2616,11 +2754,7 @@ impl InteractiveBrokersInstrumentProvider {
         // may still hold one with its time (see `split_last_trade_date`)
         for (instrument_id_str, contract) in &cache.contracts {
             if let Ok(instrument_id) = InstrumentId::from_str(instrument_id_str) {
-                if contract.contract_id != 0 {
-                    self.contract_id_to_instrument_id
-                        .insert(contract.contract_id, instrument_id);
-                }
-
+                self.map_contract_id(contract, None, instrument_id);
                 let mut contract = contract.clone();
                 trim_last_trade_date(&mut contract);
                 self.contracts.insert(instrument_id, contract);
@@ -2629,11 +2763,7 @@ impl InteractiveBrokersInstrumentProvider {
 
         for (instrument_id_str, details) in &cache.contract_details {
             if let Ok(instrument_id) = InstrumentId::from_str(instrument_id_str) {
-                if details.contract.contract_id != 0 {
-                    self.contract_id_to_instrument_id
-                        .insert(details.contract.contract_id, instrument_id);
-                }
-
+                self.map_contract_id(&details.contract, Some(details), instrument_id);
                 let mut details = details.clone();
                 split_last_trade_date(&mut details);
                 self.contracts
@@ -2642,11 +2772,12 @@ impl InteractiveBrokersInstrumentProvider {
             }
         }
 
-        // Restore contract ID mappings
+        // Restore the contract ID entries no cached contract produced, such as a BAG's
         for (contract_id, instrument_id_str) in &cache.contract_id_to_instrument_id {
             if let Ok(instrument_id) = InstrumentId::from_str(instrument_id_str) {
                 self.contract_id_to_instrument_id
-                    .insert(*contract_id, instrument_id);
+                    .entry(*contract_id)
+                    .or_insert(instrument_id);
             }
         }
 
@@ -2724,6 +2855,17 @@ mod tests {
             );
 
             self.price_magnifiers.insert(instrument_id, price_magnifier);
+        }
+
+        pub(crate) fn insert_test_contract(&self, instrument: InstrumentAny, contract: Contract) {
+            self.cache_instrument(
+                instrument.id(),
+                instrument,
+                None,
+                Some(contract),
+                Some(1),
+                false,
+            );
         }
 
         pub(crate) fn insert_test_contract_id_mapping(
@@ -3217,6 +3359,50 @@ mod tests {
 
         assert!(loaded);
         assert_eq!(provider.count(), 0);
+    }
+
+    #[rstest]
+    #[case::xnas_restored_last("XNAS")]
+    #[case::nasdaq_restored_last("NASDAQ")]
+    #[tokio::test]
+    async fn test_load_cache_applies_contract_id_ownership(#[case] last_venue: &str) {
+        let (provider, _temp_dir) = create_test_provider_with_cache();
+        let cache_path = provider.config.cache_path.as_ref().unwrap().clone();
+        let contract = crate::stubs::aapl_contract(265_598);
+
+        for venue in ["XNAS", "NASDAQ"] {
+            let instrument_id = InstrumentId::new(Symbol::from("AAPL"), Venue::from(venue));
+            let instrument = create_test_instrument(instrument_id);
+            provider.cache_instrument(
+                instrument_id,
+                instrument,
+                None,
+                Some(contract.clone()),
+                Some(1),
+                false,
+            );
+        }
+
+        // A cache saved while the last load owned the contract ID entry
+        provider.insert_test_contract_id_mapping(265_598, InstrumentId::from("AAPL.XNAS"));
+        provider.save_cache(&cache_path).await.unwrap();
+
+        // Under a last-write rule the alias restored last would own the entry
+        let mut cache: InstrumentCache =
+            serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
+        let restored_last =
+            |id: &String| InstrumentId::from(id.as_str()).venue == Venue::from(last_venue);
+        cache.contracts.sort_by_key(|(id, _)| restored_last(id));
+        cache.instruments.sort_by_key(|(id, _)| restored_last(id));
+        std::fs::write(&cache_path, serde_json::to_string(&cache).unwrap()).unwrap();
+        let new_provider =
+            InteractiveBrokersInstrumentProvider::new(provider.config.clone()).unwrap();
+
+        assert!(new_provider.load_cache(&cache_path).await.unwrap());
+        assert_eq!(
+            new_provider.get_instrument_id_by_contract_id(265_598),
+            Some(InstrumentId::from("AAPL.NASDAQ"))
+        );
     }
 
     #[tokio::test]

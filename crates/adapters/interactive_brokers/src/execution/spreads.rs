@@ -54,21 +54,27 @@ impl InteractiveBrokersExecutionClient {
             order.spread_fill_ids.insert(fill_id);
         }
 
-        // A leg execution carries the leg contract itself, so its instrument resolves as for a
-        // plain fill and must be one of the spread's legs
-        let leg_id = match instrument_provider
-            .get_instrument_id_by_contract_id(exec_data.contract.contract_id)
-        {
-            Some(leg_id) => leg_id,
-            None => Self::resolve_contract_instrument_id(instrument_provider, &exec_data.contract)?,
-        };
-
+        // A leg execution carries the leg contract itself, so it must match one of the spread's
+        // legs, and the leg fill takes that leg's ID.
         let spread_legs = parse_spread_instrument_id_to_legs(&fill.spread_instrument_id)?;
-        anyhow::ensure!(
-            spread_legs.iter().any(|(id, _)| *id == leg_id),
-            "Execution instrument {leg_id} is not a leg of spread {}",
-            fill.spread_instrument_id
-        );
+        let mut leg_id = None;
+
+        for (id, _) in &spread_legs {
+            if instrument_provider.contract_matches_instrument(&exec_data.contract, *id)? {
+                leg_id = Some(*id);
+                break;
+            }
+        }
+        let leg_id = leg_id.with_context(|| {
+            let contract_id = exec_data.contract.contract_id;
+            let execution_id = instrument_provider
+                .get_instrument_id_by_contract_id(contract_id)
+                .map_or_else(|| contract_id.to_string(), |id| id.to_string());
+            format!(
+                "Execution instrument {execution_id} is not a leg of spread {}",
+                fill.spread_instrument_id
+            )
+        })?;
 
         Self::generate_leg_fill(
             exec_data,

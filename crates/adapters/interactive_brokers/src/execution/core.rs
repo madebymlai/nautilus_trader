@@ -134,6 +134,147 @@ pub(super) fn coded_denial_reason(code: &str, detail: &str) -> String {
     format!("{code}: {detail}")
 }
 
+/// Labels IB reports with the instrument IDs Nautilus holds, on the core thread.
+///
+/// IB reports a contract under the ID that owns its contract ID entry, but a contract loaded
+/// under several IDs can be traded under any of them, and reconciliation matches reports to the
+/// cache by instrument. So a fill report for a cached order carries the order's ID, and a position
+/// report the ID of the contract's only open position in the cache, or in a mass status with none
+/// open, the only ID that fills missing from the cache leave a position on. A mass status also
+/// labels its order status reports, since it reads their IDs for deferred orders.
+pub(super) struct CachedReportLabels {
+    core: ExecutionClientCore,
+    instrument_provider: Arc<InteractiveBrokersInstrumentProvider>,
+}
+
+impl CachedReportLabels {
+    pub(super) fn order_reports(&self, reports: &mut [OrderStatusReport]) {
+        let cache = self.core.cache();
+
+        for report in reports {
+            if let Some(instrument_id) = self.cached_order_alias(
+                &cache,
+                report.instrument_id,
+                report.client_order_id,
+                report.venue_order_id,
+            ) {
+                report.instrument_id = instrument_id;
+            }
+        }
+    }
+
+    pub(super) fn fill_reports(&self, reports: &mut [FillReport]) {
+        let cache = self.core.cache();
+
+        for report in reports {
+            if let Some(instrument_id) = self.cached_order_alias(
+                &cache,
+                report.instrument_id,
+                report.client_order_id,
+                report.venue_order_id,
+            ) {
+                report.instrument_id = instrument_id;
+            }
+        }
+    }
+
+    // `fills` are this batch's labeled fill reports. Those the cache has applied are already in its
+    // positions, so only the others can open the reported one: an ID they leave a net quantity on
+    // holds a position they opened, while a round trip they close leaves none
+    pub(super) fn position_reports(
+        &self,
+        reports: &mut [PositionStatusReport],
+        fills: &[FillReport],
+    ) {
+        let cache = self.core.cache();
+        let open: AHashSet<InstrumentId> = cache
+            .positions_open(None, None, None, Some(&self.core.account_id), None)
+            .iter()
+            .map(|position| position.instrument_id)
+            .collect();
+        // Positions keep the trade IDs of orders purged from the cache
+        let position_trade_ids: AHashSet<TradeId> = cache
+            .positions(None, None, None, Some(&self.core.account_id), None)
+            .iter()
+            .flat_map(|position| position.trade_ids.iter().copied())
+            .collect();
+        let mut filled: AHashMap<InstrumentId, Decimal> = AHashMap::new();
+
+        for fill in fills.iter().filter(|fill| {
+            !position_trade_ids.contains(&fill.trade_id) && !order_holds_fill(&cache, fill)
+        }) {
+            let quantity = fill.last_qty.as_decimal();
+            *filled.entry(fill.instrument_id).or_default() += match fill.order_side {
+                OrderSide::Buy => quantity,
+                OrderSide::Sell => -quantity,
+            };
+        }
+
+        for report in reports {
+            let reported = report.instrument_id;
+            if open.contains(&reported) {
+                continue;
+            }
+
+            let held: Vec<_> = open
+                .iter()
+                .filter(|id| self.is_alias(reported, **id))
+                .collect();
+            let candidates: Vec<_> = if held.is_empty() {
+                filled
+                    .iter()
+                    .filter(|(id, quantity)| {
+                        !quantity.is_zero() && (**id == reported || self.is_alias(reported, **id))
+                    })
+                    .map(|(id, _)| id)
+                    .collect()
+            } else {
+                held
+            };
+
+            if let [alias] = candidates.as_slice() {
+                report.instrument_id = **alias;
+            }
+        }
+    }
+
+    fn cached_order_alias(
+        &self,
+        cache: &Cache,
+        reported: InstrumentId,
+        client_order_id: Option<ClientOrderId>,
+        venue_order_id: VenueOrderId,
+    ) -> Option<InstrumentId> {
+        let client_order_id =
+            client_order_id.or_else(|| cache.client_order_id(&venue_order_id).copied())?;
+        let instrument_id = cache.order(&client_order_id)?.instrument_id();
+        self.is_alias(reported, instrument_id)
+            .then_some(instrument_id)
+    }
+
+    // Whether the contract reported as `reported` also loaded under `instrument_id`
+    fn is_alias(&self, reported: InstrumentId, instrument_id: InstrumentId) -> bool {
+        instrument_id != reported
+            && self
+                .instrument_provider
+                .instrument_id_to_ib_contract(&reported)
+                .is_some_and(|contract| {
+                    self.instrument_provider
+                        .contract_matches_instrument(&contract, instrument_id)
+                        .unwrap_or(false)
+                })
+    }
+}
+
+// Whether `fill`'s cached order holds it. A netting position that reopens from flat drops its
+// earlier trade IDs, so a closed cycle's fills may be on the order alone.
+fn order_holds_fill(cache: &Cache, fill: &FillReport) -> bool {
+    fill.client_order_id
+        .or_else(|| cache.client_order_id(&fill.venue_order_id).copied())
+        .and_then(|client_order_id| cache.order(&client_order_id))
+        .is_some_and(|order| order.trade_ids().contains(&&fill.trade_id))
+}
+
 /// Interactive Brokers execution client.
 ///
 /// This client provides order execution functionality using the `rust-ibapi` library.
@@ -560,10 +701,10 @@ impl InteractiveBrokersExecutionClient {
             return Ok(None);
         };
 
-        let resolved = provider.resolve_instrument_id_for_contract(&data.contract)?;
         anyhow::ensure!(
-            resolved == instrument_id,
-            "IB order query resolved an unexpected instrument {resolved}"
+            provider.contract_matches_instrument(&data.contract, instrument_id)?,
+            "IB order query returned contract {} for an instrument other than {instrument_id}",
+            data.contract.contract_id
         );
         orders
             .lock()?
@@ -1452,10 +1593,14 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         cmd: &GenerateFillReports,
     ) -> Option<ExecutionReportTask<Vec<FillReport>>> {
         let report_client = self.report_client().ok()?;
+        let labels = self.report_labels();
         let command = cmd.clone();
         Some(ExecutionReportTask::new(
             async move { report_client.generate_fill_reports(command).await },
-            Ok,
+            move |mut reports: Vec<FillReport>| {
+                labels.fill_reports(&mut reports);
+                Ok(reports)
+            },
         ))
     }
 
@@ -1463,7 +1608,9 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
-        self.report_client()?.generate_fill_reports(cmd).await
+        let mut reports = self.report_client()?.generate_fill_reports(cmd).await?;
+        self.report_labels().fill_reports(&mut reports);
+        Ok(reports)
     }
 
     fn generate_position_status_reports_task(
@@ -1471,6 +1618,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         cmd: &GeneratePositionStatusReports,
     ) -> Option<ExecutionReportTask<Vec<PositionStatusReport>>> {
         let report_client = self.report_client().ok()?;
+        let labels = self.report_labels();
         let command = cmd.clone();
 
         Some(ExecutionReportTask::new(
@@ -1479,7 +1627,10 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                     .generate_position_status_reports(&command)
                     .await
             },
-            Ok,
+            move |mut reports: Vec<PositionStatusReport>| {
+                labels.position_reports(&mut reports, &[]);
+                Ok(reports)
+            },
         ))
     }
 
@@ -1487,9 +1638,12 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         &self,
         cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
-        self.report_client()?
+        let mut reports = self
+            .report_client()?
             .generate_position_status_reports(cmd)
-            .await
+            .await?;
+        self.report_labels().position_reports(&mut reports, &[]);
+        Ok(reports)
     }
 
     async fn generate_mass_status(
@@ -1525,7 +1679,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         let (order_evidence, fill_evidence, position_reports) = tokio::try_join!(
             report_client.generate_order_evidence(&order_cmd),
             report_client.generate_fill_evidence(fill_cmd),
-            self.generate_position_status_reports(&position_cmd),
+            report_client.generate_position_status_reports(&position_cmd),
         )?;
 
         if !fill_evidence.missing_commissions.is_empty() {
@@ -2353,6 +2507,10 @@ impl InteractiveBrokersExecutionClient {
             reports: mut order_reports,
             open_order_ids,
         } = order_evidence;
+        let labels = self.report_labels();
+        labels.order_reports(&mut order_reports);
+        labels.fill_reports(&mut fill_evidence.reports);
+        labels.position_reports(&mut position_reports, &fill_evidence.reports);
         let deferred_orders = fill_evidence.orders_missing_commission();
         if !deferred_orders.is_empty() {
             let positions_affected = Self::deferred_order_instruments(
@@ -2465,6 +2623,13 @@ impl InteractiveBrokersExecutionClient {
             self.ib_account,
             Duration::from_secs(self.config.request_timeout),
         ))
+    }
+
+    fn report_labels(&self) -> CachedReportLabels {
+        CachedReportLabels {
+            core: self.core.clone(),
+            instrument_provider: Arc::clone(&self.instrument_provider),
+        }
     }
 
     pub(super) fn execution_filter(ib_account: Ustr, start: Option<UnixNanos>) -> ExecutionFilter {

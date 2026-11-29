@@ -574,6 +574,14 @@ On connect, the execution client resolves the instrument of every open position 
 any instrument absent from the cache. Thus, a position in a contract outside the provider's `load_ids` still
 recovers at startup instead of aborting the node.
 
+One IB contract can load under several instrument IDs, such as a COMEX future under `GCG27.COMEX`
+and `GCG27.GLBX`. A fill report carries the ID of its cached order, as does an order status report
+at startup. A position report carries the ID of the contract's only open position, or at startup
+with none open, the only ID that fills missing from the cache leave a position on. Other reports
+carry the ID on the contract's venue, otherwise the last in sort order. Without
+[persisted execution state](../concepts/execution/reconciliation.md), a restart restores positions
+under that ID.
+
 For a pending-cancel order missing from the open-orders snapshot, the adapter checks execution
 history before emitting a canceled event. Replayed executions are deduplicated after terminal order
 state is evicted, including generated spread-leg fills.

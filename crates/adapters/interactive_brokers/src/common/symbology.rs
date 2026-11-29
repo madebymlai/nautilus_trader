@@ -539,6 +539,16 @@ pub fn possible_exchanges_for_venue(venue: &str) -> Vec<String> {
         return vec!["SMART".to_string()];
     }
 
+    // COMEX is tried after the GLBX members so it does not slow their lookups, and stays out of
+    // `VENUE_MEMBERS` so a COMEX contract keeps its COMEX venue.
+    if venue == "GLBX" {
+        return VENUE_MEMBERS[venue]
+            .iter()
+            .chain(&["COMEX"])
+            .map(|exchange| (*exchange).to_string())
+            .collect();
+    }
+
     if let Some(exchanges) = VENUE_MEMBERS.get(venue) {
         return exchanges
             .iter()
@@ -1625,11 +1635,10 @@ mod tests {
     }
 
     #[rstest]
-    fn test_possible_exchanges_for_opra_routes_to_smart() {
-        assert_eq!(
-            possible_exchanges_for_venue("OPRA"),
-            vec!["SMART".to_string()]
-        );
+    #[case("OPRA", &["SMART"])]
+    #[case("GLBX", &["CBOT", "CME", "NYBOT", "NYMEX", "COMEX"])]
+    fn test_possible_exchanges_for_venue(#[case] venue: &str, #[case] expected: &[&str]) {
+        assert_eq!(possible_exchanges_for_venue(venue), expected);
     }
 
     #[rstest]

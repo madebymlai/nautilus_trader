@@ -260,7 +260,10 @@ impl HistoricalInteractiveBrokersClient {
         }
 
         // Convert instrument IDs to contracts using instrument provider
-        let mut all_contracts = contracts;
+        let mut all_contracts: Vec<(Contract, Option<InstrumentId>)> = contracts
+            .into_iter()
+            .map(|contract| (contract, None))
+            .collect();
 
         for instrument_id in instrument_ids {
             // Try to find instrument in provider first
@@ -285,7 +288,7 @@ impl HistoricalInteractiveBrokersClient {
                 .resolve_contract_for_instrument_async(&self.ib_client, instrument_id)
                 .await
             {
-                all_contracts.push(contract);
+                all_contracts.push((contract, Some(instrument_id)));
             } else {
                 tracing::warn!(
                     "Failed to convert instrument_id {} to IB contract, skipping",
@@ -295,7 +298,7 @@ impl HistoricalInteractiveBrokersClient {
         }
 
         // Auto-fetch contracts if not cached (by contract ID)
-        for contract in &all_contracts {
+        for (contract, _) in &all_contracts {
             if let Some(instrument_id) = self
                 .instrument_provider
                 .get_instrument_id_by_contract_id(contract.contract_id)
@@ -325,7 +328,7 @@ impl HistoricalInteractiveBrokersClient {
 
         let mut all_bars = Vec::new();
 
-        for contract in all_contracts {
+        for (contract, requested_id) in all_contracts {
             for bar_spec_str in &bar_specifications {
                 // Parse bar spec (e.g., "1-HOUR-LAST")
                 let parts: Vec<&str> = bar_spec_str.split('-').collect();
@@ -348,7 +351,7 @@ impl HistoricalInteractiveBrokersClient {
                     _ => anyhow::bail!("Unsupported aggregation: {aggregation}"),
                 };
 
-                let instrument_id = self.resolve_instrument_id(&contract).await?;
+                let instrument_id = self.resolve_instrument_id(&contract, requested_id).await?;
                 let bar_type_with_id =
                     BarType::new(instrument_id, bar_spec, AggregationSource::External);
 
@@ -473,7 +476,10 @@ impl HistoricalInteractiveBrokersClient {
         };
 
         // Convert instrument IDs to contracts and auto-fetch if not cached
-        let mut all_contracts = contracts;
+        let mut all_contracts: Vec<(Contract, Option<InstrumentId>)> = contracts
+            .into_iter()
+            .map(|contract| (contract, None))
+            .collect();
 
         for instrument_id in instrument_ids {
             // Auto-fetch if not cached
@@ -495,7 +501,7 @@ impl HistoricalInteractiveBrokersClient {
                 .resolve_contract_for_instrument_async(&self.ib_client, instrument_id)
                 .await
             {
-                all_contracts.push(contract);
+                all_contracts.push((contract, Some(instrument_id)));
             } else {
                 tracing::warn!(
                     "Failed to convert instrument_id {} to IB contract, skipping",
@@ -505,7 +511,7 @@ impl HistoricalInteractiveBrokersClient {
         }
 
         // Auto-fetch contracts if not cached
-        for contract in &all_contracts {
+        for (contract, _) in &all_contracts {
             if let Some(instrument_id) = self
                 .instrument_provider
                 .get_instrument_id_by_contract_id(contract.contract_id)
@@ -529,8 +535,8 @@ impl HistoricalInteractiveBrokersClient {
 
         let mut all_ticks = Vec::new();
 
-        for contract in all_contracts {
-            let instrument_id = self.resolve_instrument_id(&contract).await?;
+        for (contract, requested_id) in all_contracts {
+            let instrument_id = self.resolve_instrument_id(&contract, requested_id).await?;
 
             let instrument = self
                 .instrument_provider
@@ -885,7 +891,24 @@ impl HistoricalInteractiveBrokersClient {
         Ok(loaded_instruments)
     }
 
-    async fn resolve_instrument_id(&self, contract: &Contract) -> anyhow::Result<InstrumentId> {
+    async fn resolve_instrument_id(
+        &self,
+        contract: &Contract,
+        requested_id: Option<InstrumentId>,
+    ) -> anyhow::Result<InstrumentId> {
+        // A requested ID the provider holds labels the results, since aliases share the contract ID
+        // entry, and any other keeps its venue under the provider's symbology, so GCG7.COMEX
+        // returns GCG27.COMEX.
+        if let Some(requested_id) = requested_id {
+            if self.instrument_provider.find(&requested_id).is_some() {
+                return Ok(requested_id);
+            }
+
+            return self
+                .instrument_provider
+                .instrument_id_from_contract(contract, requested_id.venue);
+        }
+
         if let Some(instrument_id) = self
             .instrument_provider
             .get_instrument_id_by_contract_id(contract.contract_id)
@@ -934,7 +957,180 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::config::InteractiveBrokersInstrumentProviderConfig;
+    use crate::{
+        config::InteractiveBrokersInstrumentProviderConfig,
+        stubs::{
+            GatewayExchange, gold_calendar_spread, gold_future, gold_future_contract,
+            serve_gateway_exchanges,
+        },
+    };
+
+    enum HistoricalRequest {
+        Bars,
+        Ticks,
+    }
+
+    #[rstest]
+    #[case::alias_bars(
+        HistoricalRequest::Bars,
+        include_str!("../../test_data/historical_bar_responses.json"),
+        &["GCG27.COMEX", "GCG27.GLBX"],
+        "GCG27.GLBX",
+        "GCG27.GLBX",
+        4
+    )]
+    #[case::alias_ticks(
+        HistoricalRequest::Ticks,
+        include_str!("../../test_data/historical_tick_responses.json"),
+        &["GCG27.COMEX", "GCG27.GLBX"],
+        "GCG27.GLBX",
+        "GCG27.GLBX",
+        1
+    )]
+    #[case::raw_symbol_bars(
+        HistoricalRequest::Bars,
+        include_str!("../../test_data/historical_raw_symbol_bar_responses.json"),
+        &[],
+        "GCG7.COMEX",
+        "GCG27.COMEX",
+        4
+    )]
+    #[case::raw_symbol_ticks(
+        HistoricalRequest::Ticks,
+        include_str!("../../test_data/historical_raw_symbol_tick_responses.json"),
+        &[],
+        "GCG7.COMEX",
+        "GCG27.COMEX",
+        1
+    )]
+    #[tokio::test]
+    async fn test_historical_request_labels_results_by_requested_id(
+        #[case] request: HistoricalRequest,
+        #[case] responses: &str,
+        #[case] loaded_ids: &[&str],
+        #[case] requested_id: &str,
+        #[case] expected_id: &str,
+        #[case] expected_count: usize,
+    ) {
+        let exchanges: Vec<GatewayExchange> = serde_json::from_str(responses).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_gateway_exchanges(listener, exchanges, done_rx));
+
+        // Aliases load up front, and a raw symbol loads from the recorded contract details
+        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let contract = gold_future_contract(765_079_322, "GCG7", "20270224");
+
+        for instrument_id in loaded_ids {
+            let instrument = gold_future(InstrumentId::from(*instrument_id));
+            provider.insert_test_contract(instrument, contract.clone());
+        }
+        let requested_id = InstrumentId::from(requested_id);
+        let start: Timestamp = "2026-11-25T14:00:00Z".parse().unwrap();
+        let end: Timestamp = "2026-11-25T17:00:00Z".parse().unwrap();
+
+        let instrument_ids = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let ib_client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = HistoricalInteractiveBrokersClient {
+                ib_client: Arc::clone(&ib_client),
+                instrument_provider: Arc::new(provider),
+                _shared_client: None,
+            };
+            let instrument_ids: Vec<InstrumentId> = match request {
+                HistoricalRequest::Bars => client
+                    .request_bars(
+                        vec!["1-HOUR-LAST"],
+                        end,
+                        Some(start),
+                        None,
+                        None,
+                        Some(vec![requested_id]),
+                        false,
+                        10,
+                    )
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|bar| bar.bar_type.instrument_id())
+                    .collect(),
+                HistoricalRequest::Ticks => client
+                    .request_ticks(
+                        IbHistoricalTickType::Trades,
+                        start,
+                        end,
+                        None,
+                        Some(vec![requested_id]),
+                        false,
+                        10,
+                        1,
+                    )
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(Data::instrument_id)
+                    .collect(),
+            };
+            ib_client.disconnect().await;
+            done_tx.send(()).unwrap();
+            server.await.unwrap();
+            instrument_ids
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            instrument_ids,
+            vec![InstrumentId::from(expected_id); expected_count]
+        );
+    }
+
+    #[rstest]
+    #[case::spread("(1)GCG27___((1))GCJ27.COMEX", "(1)GCG27___((1))GCJ27.COMEX")]
+    #[case::raw_symbol_on_other_venue("ESH7.XCME", "ESH27.XCME")]
+    #[tokio::test]
+    async fn test_resolve_instrument_id_keeps_requested_venue(
+        #[case] requested_id: &str,
+        #[case] expected: &str,
+    ) {
+        let mut exchanges: Vec<GatewayExchange> = serde_json::from_str(include_str!(
+            "../../test_data/historical_bar_responses.json"
+        ))
+        .unwrap();
+        exchanges.truncate(1);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_gateway_exchanges(listener, exchanges, done_rx));
+        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let (spread, bag) = gold_calendar_spread("COMEX");
+        provider.insert_test_contract(spread, bag);
+        let requested_id = InstrumentId::from(requested_id);
+        let contract = provider
+            .resolve_contract_for_instrument(requested_id)
+            .unwrap();
+
+        let instrument_id = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let ib_client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = HistoricalInteractiveBrokersClient {
+                ib_client: Arc::clone(&ib_client),
+                instrument_provider: Arc::new(provider),
+                _shared_client: None,
+            };
+            let instrument_id = client
+                .resolve_instrument_id(&contract, Some(requested_id))
+                .await
+                .unwrap();
+            ib_client.disconnect().await;
+            done_tx.send(()).unwrap();
+            server.await.unwrap();
+            instrument_id
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(instrument_id, InstrumentId::from(expected));
+    }
 
     #[rstest]
     #[case::config(false)]

@@ -50,6 +50,27 @@ impl IbReportContext {
         }
     }
 
+    // Returns the ID a report for `contract` carries: `resolved` without a filter, the filter ID
+    // when the contract loaded under it, and `None` otherwise.
+    fn filtered_report_instrument_id(
+        &self,
+        contract: &Contract,
+        resolved: InstrumentId,
+        filter: Option<InstrumentId>,
+    ) -> anyhow::Result<Option<InstrumentId>> {
+        match filter {
+            None => Ok(Some(resolved)),
+            Some(filter_id)
+                if self
+                    .instrument_provider
+                    .contract_matches_instrument(contract, filter_id)? =>
+            {
+                Ok(Some(filter_id))
+            }
+            Some(_) => Ok(None),
+        }
+    }
+
     // Returns `Ok(None)` for an execution outside the command's filters and an error for one
     // that cannot be parsed
     fn build_historical_fill_report(
@@ -61,11 +82,14 @@ impl IbReportContext {
         commission_currency: &str,
         ts_init: UnixNanos,
     ) -> anyhow::Result<Option<FillReport>> {
-        if let Some(filter_id) = cmd.instrument_id
-            && instrument_id != filter_id
-        {
+        let Some(instrument_id) = self.filtered_report_instrument_id(
+            &exec_data.contract,
+            instrument_id,
+            cmd.instrument_id,
+        )?
+        else {
             return Ok(None);
-        }
+        };
 
         if let Some(filter_venue_order_id) = cmd.venue_order_id
             && ib_venue_order_id(exec_data.execution.order_id, exec_data.execution.perm_id)
@@ -278,12 +302,14 @@ impl IbReportClient {
                             )
                         })?;
 
-                    // Filter by instrument_id if specified
-                    if let Some(filter_id) = cmd.instrument_id
-                        && instrument_id != filter_id
-                    {
+                    let Some(instrument_id) = self.context.filtered_report_instrument_id(
+                        &data.contract,
+                        instrument_id,
+                        cmd.instrument_id,
+                    )?
+                    else {
                         continue;
-                    }
+                    };
 
                     // Parse to order status report using minimal OrderStatus
                     // Note: OrderState doesn't have filled/average_fill_price, so we use defaults
@@ -366,12 +392,14 @@ impl IbReportClient {
                     )
                 })?;
 
-            if cmd
-                .instrument_id
-                .is_some_and(|filter_id| instrument_id != filter_id)
-            {
+            let Some(instrument_id) = self.context.filtered_report_instrument_id(
+                &data.contract,
+                instrument_id,
+                cmd.instrument_id,
+            )?
+            else {
                 continue;
-            }
+            };
 
             let report = parse_order_data_to_report(
                 &data,
@@ -512,14 +540,24 @@ impl IbReportClient {
                         )),
                     };
 
-                    let instrument_id = instrument.id();
-
-                    // Filter by instrument_id if specified
-                    if let Some(filter_id) = cmd.instrument_id
-                        && instrument_id != filter_id
-                    {
+                    let Some(instrument_id) = self.context.filtered_report_instrument_id(
+                        &position.contract,
+                        instrument.id(),
+                        cmd.instrument_id,
+                    )?
+                    else {
                         continue;
-                    }
+                    };
+                    let instrument = if instrument_id == instrument.id() {
+                        instrument
+                    } else {
+                        self.context
+                            .instrument_provider
+                            .find(&instrument_id)
+                            .with_context(|| {
+                                format!("Instrument {instrument_id} is missing from the provider")
+                            })?
+                    };
 
                     // Determine position side
                     let position_side = if position.position == 0.0 {
@@ -788,8 +826,15 @@ impl<'a> FillReportCollector<'a> {
         instrument_id: Option<InstrumentId>,
         venue_order_id: VenueOrderId,
     ) -> bool {
-        if let (Some(filter_id), Some(instrument_id)) = (self.cmd.instrument_id, instrument_id)
-            && instrument_id != filter_id
+        if let Some(instrument_id) = instrument_id
+            && matches!(
+                self.context.filtered_report_instrument_id(
+                    &exec_data.contract,
+                    instrument_id,
+                    self.cmd.instrument_id,
+                ),
+                Ok(None)
+            )
         {
             return false;
         }
@@ -840,13 +885,20 @@ impl<'a> FillReportCollector<'a> {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::{enums::ContingencyType, instruments::stubs::equity_aapl};
+    use nautilus_model::{
+        enums::{ContingencyType, PositionSide},
+        instruments::stubs::equity_aapl,
+    };
     use rstest::rstest;
-    use serde::Deserialize;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::config::InteractiveBrokersInstrumentProviderConfig;
+    use crate::{
+        config::InteractiveBrokersInstrumentProviderConfig,
+        stubs::{
+            GatewayExchange, aapl_contract, gold_future, gold_future_contract,
+            serve_gateway_exchanges,
+        },
+    };
 
     #[rstest]
     #[tokio::test]
@@ -858,7 +910,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve_report_exchanges(listener, exchanges, done_rx));
+        let server = tokio::spawn(serve_gateway_exchanges(listener, exchanges, done_rx));
 
         let config = InteractiveBrokersInstrumentProviderConfig::default();
         let provider = Arc::new(InteractiveBrokersInstrumentProvider::new(config).unwrap());
@@ -929,7 +981,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve_report_exchanges(listener, exchanges, done_rx));
+        let server = tokio::spawn(serve_gateway_exchanges(listener, exchanges, done_rx));
 
         let config = InteractiveBrokersInstrumentProviderConfig::default();
         let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
@@ -1021,6 +1073,7 @@ mod tests {
     #[rstest]
     #[case::foreign_account(CompletedOrderCase::ForeignAccount, &[])]
     #[case::instrument_mismatch(CompletedOrderCase::InstrumentMismatch, &[])]
+    #[case::instrument_alias(CompletedOrderCase::InstrumentAlias, &["PERM-10"])]
     #[case::duplicate_venue_id(CompletedOrderCase::DuplicateVenueId, &["PERM-10"])]
     #[case::zero_quantity(CompletedOrderCase::ZeroQuantity, &[])]
     #[tokio::test]
@@ -1044,14 +1097,14 @@ mod tests {
             CompletedOrderCase::InstrumentMismatch => {
                 command.instrument_id = Some(InstrumentId::from("MSFT.XNAS"));
             }
-            CompletedOrderCase::DuplicateVenueId => {}
+            CompletedOrderCase::DuplicateVenueId | CompletedOrderCase::InstrumentAlias => {}
             CompletedOrderCase::ZeroQuantity => {
                 replace_frame_bytes(completed, b"\x32\x01\x31", b"\x32\x01\x30");
                 replace_frame_bytes(completed, b"\x9a\x07\x01\x31", b"\x9a\x07\x01\x30");
             }
         }
 
-        exchanges.push(ReportExchange {
+        exchanges.push(GatewayExchange {
             request: exchanges[1].request,
             responses: exchanges[1].responses.clone(),
         });
@@ -1059,12 +1112,20 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve_report_exchanges(listener, exchanges, done_rx));
+        let server = tokio::spawn(serve_gateway_exchanges(listener, exchanges, done_rx));
         let config = InteractiveBrokersInstrumentProviderConfig::default();
         let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
         let instrument = equity_aapl();
         let instrument_id = instrument.id;
+        let mut alias = instrument.clone();
+        alias.id = InstrumentId::from("AAPL.NASDAQ");
         provider.insert_test_instrument(instrument.into(), 265_598, 1);
+
+        if matches!(case, CompletedOrderCase::InstrumentAlias) {
+            // The contract names NASDAQ, so AAPL.NASDAQ takes its contract ID entry
+            command.instrument_id = Some(instrument_id);
+            provider.insert_test_contract(alias.into(), aapl_contract(265_598));
+        }
         let context = IbReportContext::new(Arc::new(provider), AccountId::from("IB-DU123"));
 
         let (reports_first, orders_first, reports_second, orders_second) =
@@ -1122,21 +1183,154 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_order_query_accepts_contract_loaded_under_another_id() {
+        let mut exchanges = report_exchanges();
+
+        // Open orders answer the query, then executions end with no fills
+        exchanges.truncate(2);
+        exchanges.extend(
+            serde_json::from_str::<Vec<GatewayExchange>>(include_str!(
+                "../../test_data/execution_end_responses.json"
+            ))
+            .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_gateway_exchanges(listener, exchanges, done_rx));
+
+        // The contract names NASDAQ, so AAPL.NASDAQ owns its contract ID entry
+        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let instrument = equity_aapl();
+        let instrument_id = instrument.id();
+        let mut alias = instrument.clone();
+        alias.id = InstrumentId::from("AAPL.NASDAQ");
+        let contract = aapl_contract(265_598);
+        provider.insert_test_contract(instrument.into(), contract.clone());
+        provider.insert_test_contract(alias.into(), contract);
+        let orders = OrderTracker::new(7);
+        let target = IbOrderSelector::from_venue_order_id(&VenueOrderId::from("PERM-11")).unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            let client = Client::connect(&address.to_string(), 7).await.unwrap();
+            let result = InteractiveBrokersExecutionClient::order_details_with_fills(
+                &client,
+                target,
+                instrument_id,
+                AccountId::from("IB-DU123"),
+                Ustr::from("DU123"),
+                &provider,
+                UnixNanos::new(1),
+                &orders,
+            )
+            .await
+            .unwrap();
+            client.disconnect().await;
+            done_tx.send(()).unwrap();
+            server.await.unwrap();
+            result
+        })
+        .await
+        .unwrap();
+
+        let (report, fills) = result.unwrap();
+        assert_eq!(report.venue_order_id, VenueOrderId::from("PERM-11"));
+        assert_eq!(report.instrument_id, instrument_id);
+        assert!(fills.is_empty());
+    }
+
+    #[rstest]
+    #[case::no_filter(None, Some("AAPL.NASDAQ"))]
+    #[case::resolved_id(Some("AAPL.NASDAQ"), Some("AAPL.NASDAQ"))]
+    #[case::instrument_alias(Some("AAPL.XNAS"), Some("AAPL.XNAS"))]
+    #[case::instrument_mismatch(Some("MSFT.XNAS"), None)]
+    fn test_filtered_report_instrument_id(
+        #[case] filter: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        // The contract names NASDAQ, so AAPL.NASDAQ owns its contract ID entry
+        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let instrument = equity_aapl();
+        let mut alias = instrument.clone();
+        alias.id = InstrumentId::from("AAPL.NASDAQ");
+        let contract = aapl_contract(265_598);
+        provider.insert_test_contract(instrument.into(), contract.clone());
+        provider.insert_test_contract(alias.into(), contract.clone());
+        let context = IbReportContext::new(Arc::new(provider), AccountId::from("IB-DU123"));
+
+        let instrument_id = context
+            .filtered_report_instrument_id(
+                &contract,
+                InstrumentId::from("AAPL.NASDAQ"),
+                filter.map(InstrumentId::from),
+            )
+            .unwrap();
+
+        assert_eq!(instrument_id, expected.map(InstrumentId::from));
+    }
+
+    #[tokio::test]
+    async fn test_position_report_keeps_comex_id_after_glbx_alias_loads() {
+        let exchanges: Vec<GatewayExchange> = serde_json::from_str(include_str!(
+            "../../test_data/position_report_responses.json"
+        ))
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_gateway_exchanges(listener, exchanges, done_rx));
+
+        // The COMEX ID owns the contract ID entry the GLBX alias shares
+        let provider = InteractiveBrokersInstrumentProvider::new(Default::default()).unwrap();
+        let contract = gold_future_contract(765_079_322, "GCG7", "20270224");
+
+        for instrument_id in ["GCG27.COMEX", "GCG27.GLBX"] {
+            let instrument = gold_future(InstrumentId::from(instrument_id));
+            provider.insert_test_contract(instrument, contract.clone());
+        }
+        let context = IbReportContext::new(Arc::new(provider), AccountId::from("IB-DU123"));
+        let command = GeneratePositionStatusReportsBuilder::default()
+            .ts_init(UnixNanos::new(1))
+            .build()
+            .unwrap();
+
+        let reports = tokio::time::timeout(Duration::from_secs(10), async {
+            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let report_client = IbReportClient::new(
+                Arc::clone(&client),
+                context,
+                Ustr::from("DU123"),
+                Duration::from_secs(2),
+            );
+            let reports = report_client
+                .generate_position_status_reports(&command)
+                .await
+                .unwrap();
+            client.disconnect().await;
+            done_tx.send(()).unwrap();
+            server.await.unwrap();
+            reports
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].instrument_id, InstrumentId::from("GCG27.COMEX"));
+        assert_eq!(reports[0].position_side, PositionSide::Long);
+        assert_eq!(reports[0].quantity, Quantity::from(1));
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum CompletedOrderCase {
         ForeignAccount,
         InstrumentMismatch,
+        InstrumentAlias,
         DuplicateVenueId,
         ZeroQuantity,
     }
 
-    #[derive(Deserialize)]
-    struct ReportExchange {
-        request: i32,
-        responses: Vec<Vec<u8>>,
-    }
-
-    fn report_exchanges() -> Vec<ReportExchange> {
+    fn report_exchanges() -> Vec<GatewayExchange> {
         serde_json::from_str(include_str!("../../test_data/order_report_responses.json")).unwrap()
     }
 
@@ -1147,38 +1341,5 @@ mod tests {
             .position(|bytes| bytes == original)
             .unwrap();
         frame[offset..offset + original.len()].copy_from_slice(replacement);
-    }
-
-    async fn serve_report_exchanges(
-        listener: tokio::net::TcpListener,
-        exchanges: Vec<ReportExchange>,
-        done: tokio::sync::oneshot::Receiver<()>,
-    ) {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut magic = [0_u8; 4];
-        socket.read_exact(&mut magic).await.unwrap();
-        assert_eq!(magic, *b"API\0");
-        let _version = read_ib_frame(&mut socket).await;
-        let handshake = b"213\x0020260924 12:03:00 UTC\0";
-        socket.write_u32(handshake.len() as u32).await.unwrap();
-        socket.write_all(handshake).await.unwrap();
-        for exchange in exchanges {
-            let request = read_ib_frame(&mut socket).await;
-            let message_id = i32::from_be_bytes(request[..4].try_into().unwrap());
-            assert_eq!(message_id, exchange.request);
-
-            for response in exchange.responses {
-                socket.write_all(&response).await.unwrap();
-            }
-        }
-
-        done.await.unwrap();
-    }
-
-    async fn read_ib_frame(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
-        let length = socket.read_u32().await.unwrap();
-        let mut frame = vec![0; length as usize];
-        socket.read_exact(&mut frame).await.unwrap();
-        frame
     }
 }

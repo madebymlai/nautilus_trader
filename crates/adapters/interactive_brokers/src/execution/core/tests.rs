@@ -43,14 +43,15 @@ use nautilus_model::{
     },
     events::{AccountState, OrderDeniedReason, OrderInitialized},
     identifiers::{
-        AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Symbol, TradeId, TraderId,
-        Venue, VenueOrderId,
+        AccountId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, Symbol,
+        TradeId, TraderId, Venue, VenueOrderId,
     },
     instruments::{
         CurrencyPair, FuturesContract, InstrumentAny, OptionSpread,
         stubs::{equity_aapl, equity_aapl_itch},
     },
     orders::{OrderList, builder::OrderTestBuilder},
+    position::Position,
     reports::PositionStatusReport,
     types::{Currency, Money, Price, Quantity},
 };
@@ -69,7 +70,10 @@ use crate::{
         reports::FillReportCollector,
         updates::{OrderUpdateLoopOutcome, RebindDelays},
     },
-    stubs::ChannelSubscription,
+    stubs::{
+        ChannelSubscription, GatewayExchange, aapl_contract, gold_calendar_spread, gold_future,
+        gold_future_contract, serve_gateway_exchanges,
+    },
 };
 
 const NATIVE_CLIENT_ID: i32 = 1;
@@ -1708,6 +1712,184 @@ async fn open_order_refresh_clears_pending_modify_only_on_match(
     let state = orders.lock().unwrap();
     let order = state.active_orders.get(&order_id).unwrap();
     assert_eq!(order.pending_modify.is_some(), expect_pending_after);
+}
+
+#[tokio::test]
+async fn open_order_update_accepts_contract_loaded_under_another_id() {
+    let order_id = 7502;
+    let client_order_id = ClientOrderId::from("O-ALIAS");
+    let equity = equity_aapl();
+    let instrument_id = equity.id();
+    let mut alias = equity.clone();
+    alias.id = InstrumentId::from("AAPL.NASDAQ");
+    let orders = OrderTracker::new(NATIVE_CLIENT_ID);
+    let instrument_provider = create_test_instrument_provider();
+    let (exec_sender, mut exec_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let commission_cache = Arc::new(Mutex::new(CommissionCache::new()));
+    let pending_execution_cache = Arc::new(Mutex::new(PendingExecutionCache::new()));
+    let position_tracker = create_position_tracker();
+
+    // The contract names NASDAQ, so AAPL.NASDAQ owns its contract ID entry
+    let contract = aapl_contract(12345);
+    instrument_provider.insert_test_contract(InstrumentAny::from(equity), contract.clone());
+    instrument_provider.insert_test_contract(InstrumentAny::from(alias), contract);
+    insert_tracked_order(
+        &orders,
+        order_id,
+        create_tracked_order_context(client_order_id, instrument_id),
+    );
+    let open_order = create_test_open_order(order_id, "Submitted", client_order_id.as_str());
+
+    InteractiveBrokersExecutionClient::handle_order_update(
+        &OrderUpdate::OpenOrder(open_order),
+        &orders,
+        &instrument_provider,
+        &exec_sender.clone().into(),
+        nautilus_core::time::get_atomic_clock_realtime(),
+        AccountId::from("IB-001"),
+        Ustr::from("001"),
+        &commission_cache,
+        &pending_execution_cache,
+        &position_tracker,
+        None,
+    )
+    .await
+    .unwrap();
+
+    match exec_receiver.try_recv().unwrap() {
+        ExecutionEvent::Order(OrderEventAny::Accepted(event)) => {
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.instrument_id, instrument_id);
+        }
+        event => panic!("Expected accepted event, was {event:?}"),
+    }
+}
+
+#[tokio::test]
+async fn open_order_update_accepts_comex_spread_after_one_leg_loads_through_glbx() {
+    let order_id = 7504;
+    let client_order_id = ClientOrderId::from("O-SPREAD");
+    let orders = OrderTracker::new(NATIVE_CLIENT_ID);
+    let instrument_provider = create_test_instrument_provider();
+    let (exec_sender, mut exec_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let commission_cache = Arc::new(Mutex::new(CommissionCache::new()));
+    let pending_execution_cache = Arc::new(Mutex::new(PendingExecutionCache::new()));
+    let position_tracker = create_position_tracker();
+    let february = gold_future_contract(765_079_322, "GCG7", "20270224");
+    let april = gold_future_contract(776_689_881, "GCJ7", "20270428");
+    let (spread, bag) = gold_calendar_spread("COMEX");
+    let spread_id = spread.id();
+    instrument_provider.insert_test_contract(
+        gold_future(InstrumentId::from("GCG27.COMEX")),
+        february.clone(),
+    );
+    instrument_provider.insert_test_contract(gold_future(InstrumentId::from("GCJ27.COMEX")), april);
+    instrument_provider.insert_test_contract(spread, bag.clone());
+
+    // Only the February leg loads again through GLBX
+    instrument_provider
+        .insert_test_contract(gold_future(InstrumentId::from("GCG27.GLBX")), february);
+    insert_tracked_order(
+        &orders,
+        order_id,
+        create_tracked_order_context(client_order_id, spread_id),
+    );
+    let mut open_order = create_test_open_order(order_id, "Submitted", client_order_id.as_str());
+    open_order.contract = bag;
+
+    InteractiveBrokersExecutionClient::handle_order_update(
+        &OrderUpdate::OpenOrder(open_order),
+        &orders,
+        &instrument_provider,
+        &exec_sender.clone().into(),
+        nautilus_core::time::get_atomic_clock_realtime(),
+        AccountId::from("IB-001"),
+        Ustr::from("001"),
+        &commission_cache,
+        &pending_execution_cache,
+        &position_tracker,
+        None,
+    )
+    .await
+    .unwrap();
+
+    match exec_receiver.try_recv().unwrap() {
+        ExecutionEvent::Order(OrderEventAny::Accepted(event)) => {
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.instrument_id, spread_id);
+        }
+        event => panic!("Expected accepted event, was {event:?}"),
+    }
+}
+
+#[tokio::test]
+async fn cancel_incarnation_group_accepts_contract_loaded_under_another_id() {
+    let mut exchanges: Vec<crate::stubs::GatewayExchange> = serde_json::from_str(include_str!(
+        "../../../test_data/order_report_responses.json"
+    ))
+    .unwrap();
+    exchanges.truncate(3);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = nautilus_common::live::get_runtime().spawn(crate::stubs::serve_gateway_exchanges(
+        listener, exchanges, done_rx,
+    ));
+    let equity = equity_aapl();
+    let instrument_id = equity.id();
+    let mut alias = equity.clone();
+    alias.id = InstrumentId::from("AAPL.NASDAQ");
+    let instrument_provider = create_test_instrument_provider();
+    let account_id = AccountId::from("IB-DU123");
+    let orders = OrderTracker::new(7);
+    let (exec_sender, mut exec_receiver) = tokio::sync::mpsc::unbounded_channel();
+
+    // The contract names NASDAQ, so AAPL.NASDAQ owns its contract ID entry
+    let contract = aapl_contract(265_598);
+    instrument_provider.insert_test_contract(InstrumentAny::from(equity), contract.clone());
+    instrument_provider.insert_test_contract(InstrumentAny::from(alias), contract);
+    let mut parent = create_tracked_order_context(ClientOrderId::from("O-STOP"), instrument_id);
+    parent.order_side = OrderSide::Sell;
+    parent.order_type = OrderType::StopMarket;
+    parent.perm_id = 11;
+
+    // The open orders reply carries the stop as PERM-11, which the cancel refresh checks
+    orders
+        .lock()
+        .unwrap()
+        .record_incarnation(2, &parent, account_id, 11, None, false);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let result = InteractiveBrokersExecutionClient::cancel_incarnation_group(
+            parent.client_order_id,
+            &client,
+            &orders,
+            &instrument_provider,
+            &exec_sender.clone().into(),
+            UnixNanos::new(1),
+            account_id,
+            Ustr::from("DU123"),
+            2,
+            None,
+            false,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        client.disconnect().await;
+        done_tx.send(()).unwrap();
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+
+    match exec_receiver.try_recv().unwrap() {
+        ExecutionEvent::Order(OrderEventAny::PendingCancel(event)) => {
+            assert_eq!(event.client_order_id, parent.client_order_id);
+            assert_eq!(event.instrument_id, instrument_id);
+        }
+        event => panic!("Expected pending cancel, was {event:?}"),
+    }
 }
 
 #[tokio::test]
@@ -4032,20 +4214,31 @@ fn test_report_contract_resolution_uses_cached_bag_spread_id() {
     assert_eq!(resolved, instrument_id);
 }
 
+#[rstest]
+#[case::leg_owns_contract("SMART")]
+#[case::alias_owns_contract("CBOE")]
 #[tokio::test]
-async fn test_handle_spread_execution_emits_only_leg_fill_event() {
+async fn test_handle_spread_execution_emits_only_leg_fill_event(#[case] contract_exchange: &str) {
     let instrument_provider = create_test_instrument_provider();
     let mut leg = equity_aapl();
     leg.id = create_test_leg_instrument();
     let spread = create_test_option_spread();
     let spread_instrument_id = spread.id;
     let instrument_id = leg.id;
-    instrument_provider.insert_test_instrument(InstrumentAny::from(leg), 12345, 1);
+    let mut alias = leg.clone();
+    alias.id = InstrumentId::new(Symbol::from("SPY C400"), Venue::from("CBOE"));
+    let exec_data = create_test_execution_data(213, "exec-001", 3.0, 5.25, "BOT");
+
+    // The leg contract loads under its leg ID and a CBOE alias, and the venue it names owns its entry
+    let contract = Contract {
+        exchange: Exchange::from(contract_exchange),
+        ..exec_data.contract.clone()
+    };
+    instrument_provider.insert_test_contract(InstrumentAny::from(leg), contract.clone());
+    instrument_provider.insert_test_contract(InstrumentAny::from(alias), contract);
     instrument_provider.insert_test_instrument(InstrumentAny::from(spread), 54321, 1);
     let (exec_sender, mut exec_receiver) = tokio::sync::mpsc::unbounded_channel();
     let orders = OrderTracker::new(NATIVE_CLIENT_ID);
-
-    let exec_data = create_test_execution_data(213, "exec-001", 3.0, 5.25, "BOT");
     let client_order_id = ClientOrderId::from("O-001");
     let context = create_tracked_order_context(client_order_id, spread_instrument_id);
     let account_id = AccountId::from("IB-001");
@@ -6809,6 +7002,7 @@ fn test_fill_report_collector_marks_instrument_missing_on_execution_without_comm
 #[case::unfiltered(None, None, None, true)]
 #[case::same_instrument(Some("MESZ6.CME"), None, None, true)]
 #[case::other_instrument(Some("AAPL.XNAS"), None, None, false)]
+#[case::instrument_alias(Some("MESZ6.GLBX"), None, None, true)]
 #[case::same_order(None, Some("PERM-1560507249"), None, true)]
 #[case::other_order(None, Some("PERM-1"), None, false)]
 #[case::before_end(None, None, Some("20261012 02:38:42 US/Central"), true)]
@@ -6820,11 +7014,16 @@ fn test_fill_report_collector_records_missing_commission_only_in_scope(
     #[case] recorded: bool,
 ) {
     let (client, _, _) = create_test_execution_client();
-    client.instrument_provider.insert_test_instrument(
-        InstrumentAny::from(create_test_mes_instrument()),
-        MES_CONTRACT_ID,
-        1,
-    );
+    let contract = create_test_mes_execution_data(0).contract;
+
+    // The contract names CME, so MESZ6.CME owns its contract ID entry
+    for alias in ["MESZ6.CME", "MESZ6.GLBX"] {
+        let mut instrument = create_test_mes_instrument();
+        instrument.id = InstrumentId::from(alias);
+        client
+            .instrument_provider
+            .insert_test_contract(InstrumentAny::from(instrument), contract.clone());
+    }
     let context = report_context(&client);
     let cmd = GenerateFillReportsBuilder::default()
         .ts_init(UnixNanos::default())
@@ -7097,6 +7296,803 @@ fn test_startup_reconciles_order_with_missing_commission(
         Decimal::from_str("7881.88").unwrap()
     );
     assert!(unresolved.is_empty(), "{unresolved:?}");
+}
+
+// Loads one COMEX gold future under each of `instrument_ids` into the provider and the cache
+fn load_gold_future_aliases(
+    client: &InteractiveBrokersExecutionClient,
+    cache: &Rc<RefCell<Cache>>,
+    instrument_ids: &[InstrumentId],
+) {
+    let contract = gold_future_contract(765_079_322, "GCG7", "20270224");
+
+    for instrument_id in instrument_ids {
+        let instrument = gold_future(*instrument_id);
+        client
+            .instrument_provider
+            .insert_test_contract(instrument.clone(), contract.clone());
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+    }
+}
+
+// Caches a submitted order for one gold future on `instrument_id`, accepted when it has a venue
+// order ID
+fn cache_gold_order(
+    client: &InteractiveBrokersExecutionClient,
+    cache: &Rc<RefCell<Cache>>,
+    instrument_id: InstrumentId,
+    side: OrderSide,
+    client_order_id: ClientOrderId,
+    venue_order_id: Option<VenueOrderId>,
+) -> OrderAny {
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument_id)
+        .client_order_id(client_order_id)
+        .side(side)
+        .quantity(Quantity::from(1))
+        .submit(true)
+        .build();
+    let mut cache = cache.borrow_mut();
+    cache
+        .add_order(order.clone(), None, Some(client.core.client_id), false)
+        .unwrap();
+
+    if let Some(venue_order_id) = venue_order_id {
+        let accepted = OrderEventAny::Accepted(OrderAccepted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            instrument_id,
+            client_order_id,
+            venue_order_id,
+            client.core.account_id,
+            UUID4::new(),
+            UnixNanos::new(1),
+            UnixNanos::new(1),
+            false,
+        ));
+        cache.update_order(&accepted).unwrap();
+    }
+    order
+}
+
+// Caches a filled buy of one gold future on `instrument_id` and the position it opened
+fn cache_filled_gold_buy(
+    client: &InteractiveBrokersExecutionClient,
+    cache: &Rc<RefCell<Cache>>,
+    instrument_id: InstrumentId,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+) {
+    let order = cache_gold_order(
+        client,
+        cache,
+        instrument_id,
+        OrderSide::Buy,
+        client_order_id,
+        Some(venue_order_id),
+    );
+    let filled = OrderFilled::new(
+        order.trader_id(),
+        order.strategy_id(),
+        instrument_id,
+        client_order_id,
+        venue_order_id,
+        client.core.account_id,
+        TradeId::from(format!("T-{venue_order_id}").as_str()),
+        OrderSide::Buy,
+        OrderType::Market,
+        Quantity::from(1),
+        Price::from("3682.6"),
+        Currency::USD(),
+        LiquiditySide::Taker,
+        UUID4::new(),
+        UnixNanos::new(1),
+        UnixNanos::new(1),
+        false,
+        Some(PositionId::from(
+            format!("{instrument_id}-{}", order.strategy_id()).as_str(),
+        )),
+        Some(Money::from("0.96 USD")),
+        None,
+    );
+    let position = Position::new(&gold_future(instrument_id), filled.clone());
+    let mut cache = cache.borrow_mut();
+    cache.update_order(&OrderEventAny::Filled(filled)).unwrap();
+    cache.add_position(&position, OmsType::Netting).unwrap();
+}
+
+// Caches a buy and a sell of one gold future on `instrument_id`, filled, and the position they open
+// and close
+fn cache_gold_round_trip(
+    client: &InteractiveBrokersExecutionClient,
+    cache: &Rc<RefCell<Cache>>,
+    instrument_id: InstrumentId,
+) {
+    cache_filled_gold_buy(
+        client,
+        cache,
+        instrument_id,
+        ClientOrderId::from("O-BUY"),
+        VenueOrderId::from("PERM-11"),
+    );
+    let venue_order_id = VenueOrderId::from("PERM-12");
+    let order = cache_gold_order(
+        client,
+        cache,
+        instrument_id,
+        OrderSide::Sell,
+        ClientOrderId::from("O-SELL"),
+        Some(venue_order_id),
+    );
+    let position_id = PositionId::from(format!("{instrument_id}-{}", order.strategy_id()).as_str());
+    let filled = OrderFilled::new(
+        order.trader_id(),
+        order.strategy_id(),
+        instrument_id,
+        order.client_order_id(),
+        venue_order_id,
+        client.core.account_id,
+        TradeId::from(format!("T-{venue_order_id}").as_str()),
+        OrderSide::Sell,
+        OrderType::Market,
+        Quantity::from(1),
+        Price::from("3683.6"),
+        Currency::USD(),
+        LiquiditySide::Taker,
+        UUID4::new(),
+        UnixNanos::new(1),
+        UnixNanos::new(1),
+        false,
+        Some(position_id),
+        Some(Money::from("0.96 USD")),
+        None,
+    );
+    let mut cache = cache.borrow_mut();
+    cache
+        .update_order(&OrderEventAny::Filled(filled.clone()))
+        .unwrap();
+    cache
+        .update_position_from_fill(position_id, &filled)
+        .unwrap();
+}
+
+fn gold_order_report(
+    client: &InteractiveBrokersExecutionClient,
+    instrument_id: InstrumentId,
+    side: OrderSide,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+) -> OrderStatusReport {
+    OrderStatusReport::new(
+        client.core.account_id,
+        instrument_id,
+        Some(client_order_id),
+        venue_order_id,
+        side.into(),
+        OrderType::Market,
+        TimeInForce::Gtc,
+        OrderStatus::Filled,
+        Quantity::from(1),
+        Quantity::from(1),
+        UnixNanos::new(1),
+        UnixNanos::new(1),
+        UnixNanos::new(2),
+        None,
+    )
+}
+
+// Connects the client to a fake gateway that answers `exchanges` and stays open until the
+// returned sender fires. The recorded frames are for account DU123.
+async fn connect_to_gateway(
+    client: &mut InteractiveBrokersExecutionClient,
+    exchanges: Vec<GatewayExchange>,
+) -> tokio::sync::oneshot::Sender<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    nautilus_common::live::get_runtime()
+        .spawn(serve_gateway_exchanges(listener, exchanges, done_rx));
+    client.ib_client = Some(get_or_connect("127.0.0.1", port, 7, 5, None).await.unwrap());
+    client.ib_account = Ustr::from("DU123");
+    done_tx
+}
+
+fn recorded_exchanges(json: &str) -> Vec<GatewayExchange> {
+    serde_json::from_str(json).unwrap()
+}
+
+fn gold_fill_report(
+    client: &InteractiveBrokersExecutionClient,
+    instrument_id: InstrumentId,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+) -> FillReport {
+    FillReport::new(
+        client.core.account_id,
+        instrument_id,
+        venue_order_id,
+        TradeId::from(format!("T-{venue_order_id}").as_str()),
+        OrderSide::Buy,
+        Quantity::from(1),
+        Price::from("3682.6"),
+        Money::from("0.96 USD"),
+        LiquiditySide::Taker,
+        Some(client_order_id),
+        None,
+        UnixNanos::new(1),
+        UnixNanos::new(2),
+        None,
+    )
+}
+
+fn gold_position_report(
+    client: &InteractiveBrokersExecutionClient,
+    instrument_id: InstrumentId,
+) -> PositionStatusReport {
+    PositionStatusReport::new(
+        client.core.account_id,
+        instrument_id,
+        PositionSide::Long,
+        Quantity::from(1),
+        UnixNanos::new(2),
+        UnixNanos::new(2),
+        None,
+        None,
+        Some(Decimal::from_str("3682.6").unwrap()),
+    )
+}
+
+// A strategy trading a COMEX contract through its GLBX alias holds the order and position under
+// GCG27.GLBX, while IB reports the contract under the entry owner, GCG27.COMEX
+#[rstest]
+fn test_reconciliation_keeps_order_and_position_on_traded_alias() {
+    let (client, _, cache) = create_test_execution_client();
+    let comex = InstrumentId::from("GCG27.COMEX");
+    let glbx = InstrumentId::from("GCG27.GLBX");
+    let client_order_id = ClientOrderId::from("O-GLBX");
+    let venue_order_id = VenueOrderId::from("PERM-11");
+    load_gold_future_aliases(&client, &cache, &[comex, glbx]);
+    cache_filled_gold_buy(&client, &cache, glbx, client_order_id, venue_order_id);
+
+    // IB reports the order, its fill and the position under GCG27.COMEX
+    let order_report = gold_order_report(
+        &client,
+        comex,
+        OrderSide::Buy,
+        client_order_id,
+        venue_order_id,
+    );
+    let fill_report = gold_fill_report(&client, comex, client_order_id, venue_order_id);
+    let position_report = gold_position_report(&client, comex);
+    let mass_status = client
+        .assemble_mass_status(
+            UnixNanos::new(2),
+            Some(UnixNanos::new(1)),
+            OrderEvidence {
+                reports: vec![order_report],
+                open_order_ids: AHashSet::new(),
+            },
+            FillEvidence {
+                reports: vec![fill_report],
+                ..Default::default()
+            },
+            vec![position_report],
+        )
+        .unwrap();
+
+    let unresolved = reconcile_startup_snapshot(client, &cache, &mass_status);
+
+    let cache = cache.borrow();
+    let positions = cache.positions(None, None, None, None, None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].instrument_id, glbx);
+    assert_eq!(positions[0].signed_qty, Decimal::ONE);
+    assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+}
+
+// A position check applies a fill report to its cached order only under the order's instrument
+#[rstest]
+#[case::cached_order_on_alias(true, "GCG27.GLBX")]
+#[case::uncached_order(false, "GCG27.COMEX")]
+fn test_fill_report_carries_cached_order_instrument(#[case] cached: bool, #[case] expected: &str) {
+    let (client, _, cache) = create_test_execution_client();
+    let comex = InstrumentId::from("GCG27.COMEX");
+    let glbx = InstrumentId::from("GCG27.GLBX");
+    let client_order_id = ClientOrderId::from("O-GLBX");
+    let venue_order_id = VenueOrderId::from("PERM-11");
+    load_gold_future_aliases(&client, &cache, &[comex, glbx]);
+
+    if cached {
+        cache_filled_gold_buy(&client, &cache, glbx, client_order_id, venue_order_id);
+    }
+    let mut reports = [gold_fill_report(
+        &client,
+        comex,
+        client_order_id,
+        venue_order_id,
+    )];
+
+    client.report_labels().fill_reports(&mut reports);
+
+    assert_eq!(reports[0].instrument_id, InstrumentId::from(expected));
+}
+
+// IB nets a contract into one position, so its report carries the one alias with an open
+// position, and keeps its ID when that is open or when several aliases are. Working orders do not
+// hold a position.
+#[rstest]
+#[case::open_on_alias(&["GCG27.GLBX"], &[], "GCG27.GLBX")]
+#[case::open_on_reported_and_alias(&["GCG27.COMEX", "GCG27.GLBX"], &[], "GCG27.COMEX")]
+#[case::open_on_two_aliases(&["GCG27.GLBX", "GCG27.XCEC"], &[], "GCG27.COMEX")]
+#[case::order_working_on_other_alias(&["GCG27.GLBX"], &["GCG27.XCEC"], "GCG27.GLBX")]
+fn test_position_report_carries_open_position_instrument(
+    #[case] open: &[&str],
+    #[case] working: &[&str],
+    #[case] expected: &str,
+) {
+    let (client, _, cache) = create_test_execution_client();
+    let comex = InstrumentId::from("GCG27.COMEX");
+    let aliases = [
+        comex,
+        InstrumentId::from("GCG27.GLBX"),
+        InstrumentId::from("GCG27.XCEC"),
+    ];
+    load_gold_future_aliases(&client, &cache, &aliases);
+
+    for (index, instrument_id) in open.iter().enumerate() {
+        cache_filled_gold_buy(
+            &client,
+            &cache,
+            InstrumentId::from(*instrument_id),
+            ClientOrderId::from(format!("O-{index}").as_str()),
+            VenueOrderId::from(format!("PERM-{index}").as_str()),
+        );
+    }
+
+    for (index, instrument_id) in working.iter().enumerate() {
+        cache_gold_order(
+            &client,
+            &cache,
+            InstrumentId::from(*instrument_id),
+            OrderSide::Sell,
+            ClientOrderId::from(format!("O-WORKING-{index}").as_str()),
+            Some(VenueOrderId::from(format!("PERM-WORKING-{index}").as_str())),
+        );
+    }
+    let mut reports = [gold_position_report(&client, comex)];
+
+    client.report_labels().position_reports(&mut reports, &[]);
+
+    assert_eq!(reports[0].instrument_id, InstrumentId::from(expected));
+}
+
+// With no position open, a startup position report carries the one ID that fills missing from the
+// cache leave a position on, and keeps its ID when they leave none or several, as when the window
+// starts inside a round trip
+#[rstest]
+#[case::alias_round_trip_then_reported_id(&[("GCG27.GLBX", OrderSide::Buy), ("GCG27.GLBX", OrderSide::Sell), ("GCG27.COMEX", OrderSide::Buy)], "GCG27.COMEX")]
+#[case::reported_id_round_trip_then_alias(&[("GCG27.COMEX", OrderSide::Buy), ("GCG27.COMEX", OrderSide::Sell), ("GCG27.GLBX", OrderSide::Buy)], "GCG27.GLBX")]
+#[case::window_starts_inside_alias_round_trip(&[("GCG27.GLBX", OrderSide::Sell), ("GCG27.COMEX", OrderSide::Buy)], "GCG27.COMEX")]
+fn test_position_report_carries_id_fills_leave_open(
+    #[case] fills: &[(&str, OrderSide)],
+    #[case] expected: &str,
+) {
+    let (client, _, cache) = create_test_execution_client();
+    let comex = InstrumentId::from("GCG27.COMEX");
+    load_gold_future_aliases(&client, &cache, &[comex, InstrumentId::from("GCG27.GLBX")]);
+    let fills: Vec<_> = fills
+        .iter()
+        .enumerate()
+        .map(|(index, (instrument_id, side))| {
+            let mut fill = gold_fill_report(
+                &client,
+                InstrumentId::from(*instrument_id),
+                ClientOrderId::from(format!("O-{index}").as_str()),
+                VenueOrderId::from(format!("PERM-{index}").as_str()),
+            );
+            fill.order_side = *side;
+            fill
+        })
+        .collect();
+    let mut reports = [gold_position_report(&client, comex)];
+
+    client
+        .report_labels()
+        .position_reports(&mut reports, &fills);
+
+    assert_eq!(reports[0].instrument_id, InstrumentId::from(expected));
+}
+
+// IB fills a GLBX order while the node is down, so the cache holds the order but no position yet
+#[rstest]
+#[case::accepted(true, false)]
+#[case::submitted(false, false)]
+#[case::other_order_working_on_reported_id(true, true)]
+fn test_reconciliation_puts_fill_while_down_on_traded_alias(
+    #[case] accepted: bool,
+    #[case] other_order: bool,
+) {
+    let (client, _, cache) = create_test_execution_client();
+    let comex = InstrumentId::from("GCG27.COMEX");
+    let glbx = InstrumentId::from("GCG27.GLBX");
+    let client_order_id = ClientOrderId::from("O-GLBX");
+    let venue_order_id = VenueOrderId::from("PERM-11");
+    load_gold_future_aliases(&client, &cache, &[comex, glbx]);
+    cache_gold_order(
+        &client,
+        &cache,
+        glbx,
+        OrderSide::Buy,
+        client_order_id,
+        accepted.then_some(venue_order_id),
+    );
+
+    if other_order {
+        cache_gold_order(
+            &client,
+            &cache,
+            comex,
+            OrderSide::Sell,
+            ClientOrderId::from("O-COMEX"),
+            Some(VenueOrderId::from("PERM-12")),
+        );
+    }
+    let mass_status = client
+        .assemble_mass_status(
+            UnixNanos::new(2),
+            Some(UnixNanos::new(1)),
+            OrderEvidence {
+                reports: vec![gold_order_report(
+                    &client,
+                    comex,
+                    OrderSide::Buy,
+                    client_order_id,
+                    venue_order_id,
+                )],
+                open_order_ids: AHashSet::new(),
+            },
+            FillEvidence {
+                reports: vec![gold_fill_report(
+                    &client,
+                    comex,
+                    client_order_id,
+                    venue_order_id,
+                )],
+                ..Default::default()
+            },
+            vec![gold_position_report(&client, comex)],
+        )
+        .unwrap();
+
+    let unresolved = reconcile_startup_snapshot(client, &cache, &mass_status);
+
+    let cache = cache.borrow();
+    let positions = cache.positions(None, None, None, None, None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].instrument_id, glbx);
+    assert_eq!(positions[0].signed_qty, Decimal::ONE);
+    assert!(
+        cache
+            .positions(None, Some(&comex), None, None, None)
+            .is_empty()
+    );
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+}
+
+// One ID round-trips earlier in the session, then an order on the other fills while the node is
+// down. Only the fill left open holds IB's position, whether Nautilus or another client sent it,
+// and also when the lookback window starts after the round trip's opening fill, whose orders may
+// since have been purged.
+#[rstest]
+#[case::alias_round_trip_then_reported_id_order("GCG27.GLBX", "GCG27.COMEX", true, false, false)]
+#[case::alias_round_trip_then_external_order("GCG27.GLBX", "GCG27.COMEX", false, false, false)]
+#[case::reported_id_round_trip_then_alias_order("GCG27.COMEX", "GCG27.GLBX", true, false, false)]
+#[case::window_starts_inside_reported_id_round_trip("GCG27.COMEX", "GCG27.GLBX", true, true, false)]
+#[case::window_starts_inside_purged_round_trip("GCG27.COMEX", "GCG27.GLBX", true, true, true)]
+fn test_reconciliation_puts_fill_while_down_on_id_it_opened(
+    #[case] round_trip: &str,
+    #[case] filled_while_down: &str,
+    #[case] cached: bool,
+    #[case] window_after_open: bool,
+    #[case] round_trip_purged: bool,
+) {
+    let (client, _, cache) = create_test_execution_client();
+    let comex = InstrumentId::from("GCG27.COMEX");
+    let round_trip = InstrumentId::from(round_trip);
+    let filled_while_down = InstrumentId::from(filled_while_down);
+    let client_order_id = ClientOrderId::from("O-DOWN");
+    let venue_order_id = VenueOrderId::from("PERM-13");
+    load_gold_future_aliases(&client, &cache, &[comex, InstrumentId::from("GCG27.GLBX")]);
+    cache_gold_round_trip(&client, &cache, round_trip);
+
+    if round_trip_purged {
+        let mut cache = cache.borrow_mut();
+        cache
+            .purge_order(ClientOrderId::from("O-BUY"), false)
+            .unwrap();
+        cache
+            .purge_order(ClientOrderId::from("O-SELL"), false)
+            .unwrap();
+    }
+
+    if cached {
+        cache_gold_order(
+            &client,
+            &cache,
+            filled_while_down,
+            OrderSide::Buy,
+            client_order_id,
+            Some(venue_order_id),
+        );
+    }
+
+    // IB reports every order and fill of the session, and the position, under GCG27.COMEX
+    let mut order_reports = vec![
+        gold_order_report(
+            &client,
+            comex,
+            OrderSide::Buy,
+            ClientOrderId::from("O-BUY"),
+            VenueOrderId::from("PERM-11"),
+        ),
+        gold_order_report(
+            &client,
+            comex,
+            OrderSide::Sell,
+            ClientOrderId::from("O-SELL"),
+            VenueOrderId::from("PERM-12"),
+        ),
+        gold_order_report(
+            &client,
+            comex,
+            OrderSide::Buy,
+            client_order_id,
+            venue_order_id,
+        ),
+    ];
+    let mut sold = gold_fill_report(
+        &client,
+        comex,
+        ClientOrderId::from("O-SELL"),
+        VenueOrderId::from("PERM-12"),
+    );
+    sold.order_side = OrderSide::Sell;
+    sold.last_px = Price::from("3683.6");
+    let mut fill_reports = vec![
+        gold_fill_report(
+            &client,
+            comex,
+            ClientOrderId::from("O-BUY"),
+            VenueOrderId::from("PERM-11"),
+        ),
+        sold,
+        gold_fill_report(&client, comex, client_order_id, venue_order_id),
+    ];
+
+    if !cached {
+        order_reports[2].client_order_id = None;
+        fill_reports[2].client_order_id = None;
+    }
+
+    if window_after_open {
+        order_reports.remove(0);
+        fill_reports.remove(0);
+    }
+    let mass_status = client
+        .assemble_mass_status(
+            UnixNanos::new(2),
+            Some(UnixNanos::new(1)),
+            OrderEvidence {
+                reports: order_reports,
+                open_order_ids: AHashSet::new(),
+            },
+            FillEvidence {
+                reports: fill_reports,
+                ..Default::default()
+            },
+            vec![gold_position_report(&client, comex)],
+        )
+        .unwrap();
+
+    let unresolved = reconcile_startup_snapshot(client, &cache, &mass_status);
+
+    let cache = cache.borrow();
+    let open: Vec<_> = cache
+        .positions_open(None, None, None, None, None)
+        .iter()
+        .map(|position| (position.instrument_id, position.signed_qty))
+        .collect();
+    assert_eq!(open, [(filled_while_down, Decimal::ONE)]);
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+}
+
+// A GLBX position closes while the node is down, and its closing execution has no commission
+// report, so startup reports the contract flat from the closing order's report
+#[rstest]
+fn test_reconciliation_flattens_alias_closed_while_down() {
+    let (client, _, cache) = create_test_execution_client();
+    let comex = InstrumentId::from("GCG27.COMEX");
+    let glbx = InstrumentId::from("GCG27.GLBX");
+    let sell_id = ClientOrderId::from("O-SELL");
+    let sell_venue_id = VenueOrderId::from("PERM-12");
+    load_gold_future_aliases(&client, &cache, &[comex, glbx]);
+    cache_filled_gold_buy(
+        &client,
+        &cache,
+        glbx,
+        ClientOrderId::from("O-BUY"),
+        VenueOrderId::from("PERM-11"),
+    );
+    cache_gold_order(
+        &client,
+        &cache,
+        glbx,
+        OrderSide::Sell,
+        sell_id,
+        Some(sell_venue_id),
+    );
+    let mass_status = client
+        .assemble_mass_status(
+            UnixNanos::new(2),
+            Some(UnixNanos::new(1)),
+            OrderEvidence {
+                reports: vec![gold_order_report(
+                    &client,
+                    comex,
+                    OrderSide::Sell,
+                    sell_id,
+                    sell_venue_id,
+                )],
+                open_order_ids: AHashSet::new(),
+            },
+            FillEvidence {
+                missing_commissions: vec![MissingCommission {
+                    execution_id: "exec-close".to_string(),
+                    venue_order_id: sell_venue_id,
+                }],
+                ..Default::default()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+
+    let unresolved = reconcile_startup_snapshot(client, &cache, &mass_status);
+
+    // Reconciliation flattens GCG27.GLBX with an external position, as for a deferred order on a
+    // contract loaded under one ID
+    let cache = cache.borrow();
+    let net_qty = |instrument_id: InstrumentId| -> Decimal {
+        cache
+            .positions_open(None, Some(&instrument_id), None, None, None)
+            .iter()
+            .map(|position| position.signed_qty)
+            .sum()
+    };
+    assert_eq!(net_qty(glbx), Decimal::ZERO);
+    assert!(
+        cache
+            .positions(None, Some(&comex), None, None, None)
+            .is_empty()
+    );
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+}
+
+// The periodic report tasks and the inline calls label as the mass status does
+#[rstest]
+#[case::task(true)]
+#[case::inline(false)]
+#[tokio::test]
+async fn test_position_report_hooks_carry_open_position_instrument(#[case] task: bool) {
+    let (mut client, _, cache) = create_test_execution_client();
+    let comex = InstrumentId::from("GCG27.COMEX");
+    let glbx = InstrumentId::from("GCG27.GLBX");
+    load_gold_future_aliases(&client, &cache, &[comex, glbx]);
+    cache_filled_gold_buy(
+        &client,
+        &cache,
+        glbx,
+        ClientOrderId::from("O-GLBX"),
+        VenueOrderId::from("PERM-1710407088"),
+    );
+    let exchanges = recorded_exchanges(include_str!(
+        "../../../test_data/position_report_responses.json"
+    ));
+    let _done = connect_to_gateway(&mut client, exchanges).await;
+    let cmd = GeneratePositionStatusReportsBuilder::default()
+        .ts_init(UnixNanos::new(1))
+        .build()
+        .unwrap();
+
+    let reports = if task {
+        let task = client.generate_position_status_reports_task(&cmd).unwrap();
+        task.collection.await;
+        (task.finish)().unwrap()
+    } else {
+        client.generate_position_status_reports(&cmd).await.unwrap()
+    };
+
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].instrument_id, glbx);
+    assert_eq!(reports[0].quantity, Quantity::from(1));
+}
+
+#[rstest]
+#[case::task(true)]
+#[case::inline(false)]
+#[tokio::test]
+async fn test_fill_report_hooks_carry_cached_order_instrument(#[case] task: bool) {
+    let (mut client, _, cache) = create_test_execution_client();
+    let comex = InstrumentId::from("GCG27.COMEX");
+    let glbx = InstrumentId::from("GCG27.GLBX");
+    let venue_order_id = VenueOrderId::from("PERM-1710407088");
+    load_gold_future_aliases(&client, &cache, &[comex, glbx]);
+    cache_gold_order(
+        &client,
+        &cache,
+        glbx,
+        OrderSide::Buy,
+        ClientOrderId::from("O-GLBX"),
+        Some(venue_order_id),
+    );
+    let exchanges = recorded_exchanges(include_str!("../../../test_data/execution_responses.json"));
+    let _done = connect_to_gateway(&mut client, exchanges).await;
+    let cmd = GenerateFillReportsBuilder::default()
+        .ts_init(UnixNanos::new(1))
+        .build()
+        .unwrap();
+
+    let reports = if task {
+        let task = client.generate_fill_reports_task(&cmd).unwrap();
+        task.collection.await;
+        (task.finish)().unwrap()
+    } else {
+        client.generate_fill_reports(cmd).await.unwrap()
+    };
+
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].instrument_id, glbx);
+    assert_eq!(reports[0].venue_order_id, venue_order_id);
+    assert_eq!(reports[0].last_px, Price::from("3688.2"));
+}
+
+// Startup confirms positions when an execution lacks its commission report, and a position held on
+// an alias must compare equal across the two reads
+#[rstest]
+#[tokio::test]
+async fn test_mass_status_confirms_position_held_on_alias() {
+    let (mut client, _, cache) = create_test_execution_client();
+    let comex = InstrumentId::from("GCG27.COMEX");
+    let glbx = InstrumentId::from("GCG27.GLBX");
+    load_gold_future_aliases(&client, &cache, &[comex, glbx]);
+    cache_filled_gold_buy(
+        &client,
+        &cache,
+        glbx,
+        ClientOrderId::from("O-GLBX"),
+        VenueOrderId::from("PERM-1710407088"),
+    );
+    // The execution has no commission report, so startup reads the positions twice
+    let exchanges = recorded_exchanges(include_str!(
+        "../../../test_data/mass_status_responses.json"
+    ));
+    let _done = connect_to_gateway(&mut client, exchanges).await;
+
+    let mass_status =
+        tokio::time::timeout(Duration::from_secs(10), client.generate_mass_status(None))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+    assert_eq!(
+        mass_status
+            .position_reports()
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![glbx]
+    );
 }
 
 // The account in #5350 was flat after a round trip whose opening execution had no commission
