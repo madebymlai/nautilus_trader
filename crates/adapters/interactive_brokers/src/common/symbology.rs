@@ -15,9 +15,10 @@
 
 //! Symbology for converting between Interactive Brokers contracts and Nautilus identifiers.
 
-use std::{collections::HashMap, str::FromStr, sync::LazyLock};
+use std::{str::FromStr, sync::LazyLock};
 
 use ibapi::contracts::{Contract, Currency, Exchange, OptionRight, SecurityType, Symbol};
+use indexmap::IndexMap;
 use jiff::{Timestamp, tz::Offset};
 use nautilus_model::identifiers::{
     InstrumentId, Symbol as NautilusSymbol, Venue,
@@ -428,14 +429,17 @@ fn legacy_raw_local_symbol(contract: &Contract) -> String {
 
 /// Venue to IB exchange mappings.
 /// Maps MIC venue codes to lists of IB exchange codes used by Interactive Brokers.
-pub static VENUE_MEMBERS: LazyLock<HashMap<&'static str, Vec<&'static str>>> =
+///
+/// Converting an exchange to a MIC venue takes the first venue listing it, so each exchange's
+/// MIC comes before its segments and `GLBX`.
+pub static VENUE_MEMBERS: LazyLock<IndexMap<&'static str, Vec<&'static str>>> =
     LazyLock::new(|| {
-        let mut map = HashMap::new();
+        let mut map = IndexMap::new();
         // ICE Endex
         map.insert("NDEX", vec!["ENDEX"]);
         // CME Group Exchanges
         map.insert("XCME", vec!["CME"]);
-        map.insert("XCEC", vec!["CME"]);
+        map.insert("XCEC", vec!["COMEX"]);
         map.insert("XFXS", vec!["CME"]);
         // Chicago Board of Trade Segments
         map.insert("XCBT", vec!["CBOT"]);
@@ -465,7 +469,7 @@ pub static VENUE_MEMBERS: LazyLock<HashMap<&'static str, Vec<&'static str>>> =
         map.insert("XETR", vec!["IBIS"]);
         map.insert("XEUR", vec!["DTB", "EUREX", "SOFFEX"]);
         map.insert("XAMS", vec!["AEB"]);
-        map.insert("XBRU", vec!["EBS"]);
+        map.insert("XBRU", vec!["ENEXT.BE"]);
         map.insert("XBRD", vec!["BELFOX"]);
         map.insert("XLIS", vec!["BVLP"]);
         map.insert("XDUB", vec!["IRE"]);
@@ -493,7 +497,7 @@ pub static VENUE_MEMBERS: LazyLock<HashMap<&'static str, Vec<&'static str>>> =
         map.insert("XOSE", vec!["OSE.JPN"]);
         map.insert("XTKS", vec!["TSEJ", "TSE.JPN"]);
         map.insert("XKRX", vec!["KSE", "KRX"]);
-        map.insert("XTAI", vec!["TASE", "TWSE"]);
+        map.insert("XTAI", vec!["TWSE"]);
         map.insert("XSHG", vec!["SEHKNTL", "SSE"]);
         map.insert("XSHE", vec!["SEHKSZSE"]);
         map.insert("XNSE", vec!["NSE"]);
@@ -719,7 +723,8 @@ pub fn determine_venue_from_contract(
     exchange
 }
 
-/// Convert an Interactive Brokers exchange code to a MIC venue when known.
+/// Convert an Interactive Brokers exchange code to a MIC venue when known, the first venue in
+/// `VENUE_MEMBERS` that lists it.
 #[must_use]
 pub fn exchange_to_mic_venue(exchange: &str) -> Option<String> {
     VENUE_MEMBERS.iter().find_map(|(venue_member, exchanges)| {
@@ -1714,6 +1719,37 @@ mod tests {
         let result = Symbology::new(SymbologyMethod::Simplified).contract(instrument_id, None);
 
         assert!(result.is_err());
+    }
+
+    #[rstest]
+    #[case("CME", "XCME")]
+    #[case("CBOT", "XCBT")]
+    #[case("NYMEX", "XNYM")]
+    #[case("NYBOT", "IFUS")]
+    #[case("COMEX", "XCEC")]
+    #[case("EBS", "XSWX")]
+    #[case("ENEXT.BE", "XBRU")]
+    #[case("TASE", "XTAE")]
+    fn test_exchange_to_mic_venue_returns_first_listed_venue(
+        #[case] exchange: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(exchange_to_mic_venue(exchange).as_deref(), Some(expected));
+    }
+
+    #[rstest]
+    #[case("GCG27.XCEC", SecurityType::Future)]
+    #[case("OGF27 C3700.XCEC", SecurityType::FuturesOption)]
+    fn test_instrument_id_to_ib_contract_maps_xcec_to_comex(
+        #[case] instrument_id: &str,
+        #[case] security_type: SecurityType,
+    ) {
+        let contract = Symbology::new(SymbologyMethod::Simplified)
+            .contract(InstrumentId::from(instrument_id), None)
+            .unwrap();
+
+        assert_eq!(contract.security_type, security_type);
+        assert_eq!(contract.exchange.as_str(), "COMEX");
     }
 
     #[rstest]

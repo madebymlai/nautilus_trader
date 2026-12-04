@@ -621,7 +621,9 @@ Rust APIs use `nautilus_model::identifiers::futures::FuturesYearDigits::{One, Tw
 default. Python configuration keeps the integer values `1` and `2`.
 
 When using Databento data with Interactive Brokers execution, set `futures_year_digits` to the same
-value in both adapters so their instrument IDs match.
+value in both adapters so their instrument IDs match. For CME Group futures and their options, also set
+`use_exchange_as_venue=True` on the Databento client and `convert_exchange_to_mic_venue=True` here, so
+both use the exchange's MIC venue, such as `GCG27.XCEC` for a COMEX gold future.
 
 After upgrading, either set `futures_year_digits=1` on `InteractiveBrokersInstrumentProviderConfig` or
 re-import existing data into a separate catalog, rebuild instrument caches, and update configured instrument IDs. Renaming catalog files does not change
