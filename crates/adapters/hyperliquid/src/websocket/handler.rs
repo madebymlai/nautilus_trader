@@ -1544,11 +1544,15 @@ impl FeedHandler {
             }
 
             for (index, ctx) in ctxs.into_iter().enumerate() {
-                let Some(Some(instrument_id)) = instrument_ids.get(index).copied() else {
-                    log::warn!(
-                        "Missing Hyperliquid allDexsAssetCtxs instrument mapping for dex='{dex}' index={index}"
-                    );
-                    continue;
+                let instrument_id = match instrument_ids.get(index).copied() {
+                    Some(Some(instrument_id)) => instrument_id,
+                    Some(None) => continue,
+                    None => {
+                        log::warn!(
+                            "Missing Hyperliquid allDexsAssetCtxs instrument mapping for dex='{dex}' index={index}"
+                        );
+                        continue;
+                    }
                 };
 
                 match Self::normalize_all_dex_asset_ctx_entry(&dex, instrument_id, ctx) {
@@ -2231,6 +2235,7 @@ pub(super) mod tests {
             HYPERLIQUID_VENUE, HYPERLIQUID_WS_MESSAGES_PER_MINUTE, HYPERLIQUID_WS_SUBSCRIPTIONS_MAX,
         },
         data_types::{HyperliquidAllDexsAssetCtxs, HyperliquidOpenInterest},
+        websocket::book::BookStreamOptions,
     };
 
     const SECRET_MARKER: &str = "OUTBOUND_SECRET_MARKER";
@@ -2881,7 +2886,7 @@ pub(super) mod tests {
         let registration = crate::websocket::book::BookStreamRegistry::default().register(
             "BTC".into(),
             stream_use,
-            Default::default(),
+            BookStreamOptions::default(),
         );
         let (cancel, gate) = tracker
             .register_compact(

@@ -36,6 +36,7 @@ use axum::{
     response::{IntoResponse, Json, Response},
     routing::{get, post},
 };
+use nautilus_network::websocket::TransportBackend;
 use serde_json::{Value, json};
 
 use super::{BybitEnvironment, BybitExecutionClientConfig, BybitProductType};
@@ -85,6 +86,7 @@ pub(super) struct TestServerState {
     pub(super) switch_mode_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     pub(super) set_leverage_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     pub(super) set_margin_mode_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    pub(super) set_margin_mode_response: Arc<tokio::sync::Mutex<Option<(StatusCode, Value)>>>,
 }
 
 impl Default for TestServerState {
@@ -133,6 +135,7 @@ impl Default for TestServerState {
             switch_mode_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             set_leverage_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             set_margin_mode_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            set_margin_mode_response: Arc::default(),
         }
     }
 }
@@ -621,6 +624,10 @@ async fn handle_set_margin_mode(
         state.set_margin_mode_requests.lock().await.push(value);
     }
 
+    if let Some((status, response)) = state.set_margin_mode_response.lock().await.as_ref() {
+        return (*status, Json(response.clone())).into_response();
+    }
+
     Json(json!({
         "retCode": 0,
         "retMsg": "OK",
@@ -1062,7 +1069,7 @@ pub(super) fn create_test_exec_config(addr: SocketAddr) -> BybitExecutionClientC
         futures_leverages: None,
         position_mode: None,
         margin_mode: None,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         ..Default::default()
     }
 }
