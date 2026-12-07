@@ -81,6 +81,15 @@ impl Symbology {
         contract: &Contract,
         venue: Option<Venue>,
     ) -> anyhow::Result<InstrumentId> {
+        if contract.security_type == SecurityType::Stock {
+            let symbol = if contract.local_symbol.is_empty() {
+                contract.symbol.as_str()
+            } else {
+                contract.local_symbol.as_str()
+            };
+            anyhow::ensure!(!symbol.trim().is_empty(), "Missing IB stock symbol");
+        }
+
         let instrument_id = match self.method {
             SymbologyMethod::Simplified => contract_to_instrument_id_simplified(
                 contract,
@@ -435,7 +444,7 @@ pub static VENUE_MEMBERS: LazyLock<HashMap<&'static str, Vec<&'static str>>> =
         map.insert("NDEX", vec!["ENDEX"]);
         // CME Group Exchanges
         map.insert("XCME", vec!["CME"]);
-        map.insert("XCEC", vec!["CME"]);
+        map.insert("XCEC", vec!["COMEX"]);
         map.insert("XFXS", vec!["CME"]);
         // Chicago Board of Trade Segments
         map.insert("XCBT", vec!["CBOT"]);
@@ -600,7 +609,7 @@ const VENUES_FUT: &[&str] = &[
     "NYBOTOPTIONS",
     "ECBOT",
 ];
-const VENUES_CFD: &[&str] = &["IBCFD", "SMART"];
+const VENUES_CFD: &[&str] = &["IBCFD"];
 const VENUES_CMDTY: &[&str] = &["IBCMDTY"];
 
 fn venue_matches(venue_str: &str, venues: &[&str]) -> bool {
@@ -649,7 +658,7 @@ const FUTURES_MONTH_CODES: &[(char, &str)] = &[
     ('Z', "12"),
 ];
 
-/// Returns the venue `symbol_to_mic_venue` maps the contract's symbol to, by prefix match.
+/// Returns the venue for the longest `symbol_to_mic_venue` prefix that matches the contract symbol.
 #[must_use]
 pub fn symbol_mic_venue(
     contract: &Contract,
@@ -658,7 +667,8 @@ pub fn symbol_mic_venue(
     let symbol = contract.symbol.as_str();
     symbol_to_mic_venue
         .iter()
-        .find(|(symbol_prefix, _)| symbol.starts_with(symbol_prefix.as_str()))
+        .filter(|(symbol_prefix, _)| symbol.starts_with(symbol_prefix.as_str()))
+        .max_by_key(|(symbol_prefix, _)| symbol_prefix.len())
         .map(|(_, symbol_venue)| symbol_venue.clone())
 }
 
@@ -722,11 +732,15 @@ pub fn determine_venue_from_contract(
 /// Convert an Interactive Brokers exchange code to a MIC venue when known.
 #[must_use]
 pub fn exchange_to_mic_venue(exchange: &str) -> Option<String> {
-    VENUE_MEMBERS.iter().find_map(|(venue_member, exchanges)| {
-        exchanges
-            .contains(&exchange)
-            .then(|| (*venue_member).to_string())
-    })
+    // Prefer operating MICs where CME Group exchanges have multiple venue entries
+    ["XCME", "XCBT", "XNYM"]
+        .iter()
+        .chain(VENUE_MEMBERS.keys())
+        .find_map(|venue| {
+            VENUE_MEMBERS[*venue]
+                .contains(&exchange)
+                .then(|| (*venue).to_string())
+        })
 }
 
 /// Convert a NautilusTrader `InstrumentId` to an Interactive Brokers `Contract`.
@@ -992,7 +1006,7 @@ fn instrument_id_to_contract(
         security_type: SecurityType::Stock,
         exchange: Exchange::from("SMART"),
         currency: Currency::from(""), // Will be resolved from contract details
-        primary_exchange: Exchange::from(exchange_str),
+        primary_exchange: stock_primary_exchange(exchange_str),
         ..Default::default()
     }
 }
@@ -1040,7 +1054,7 @@ fn instrument_id_to_ib_contract_raw(
         SecurityType::Stock => Contract {
             security_type,
             exchange: Exchange::from("SMART"),
-            primary_exchange: Exchange::from(exchange_str),
+            primary_exchange: stock_primary_exchange(exchange_str),
             local_symbol: local_symbol.to_string(),
             ..Default::default()
         },
@@ -1066,6 +1080,13 @@ fn instrument_id_to_ib_contract_raw(
     };
 
     Some(contract)
+}
+
+fn stock_primary_exchange(exchange: &str) -> Exchange {
+    match exchange {
+        "SMART" => Exchange::from(""),
+        exchange => Exchange::from(exchange),
+    }
 }
 
 /// Currency pair captures
@@ -1384,6 +1405,7 @@ mod tests {
 
     use super::{
         Symbology, exchange_to_mic_venue, instrument_id_to_contract, possible_exchanges_for_venue,
+        symbol_mic_venue,
     };
     use crate::config::SymbologyMethod;
 
@@ -1625,11 +1647,11 @@ mod tests {
     }
 
     #[rstest]
-    fn test_possible_exchanges_for_opra_routes_to_smart() {
-        assert_eq!(
-            possible_exchanges_for_venue("OPRA"),
-            vec!["SMART".to_string()]
-        );
+    #[case("OPRA", &["SMART"])]
+    #[case("XCEC", &["COMEX"])]
+    #[case("GLBX", &["CBOT", "CME", "NYBOT", "NYMEX"])]
+    fn test_possible_exchanges_for_venue(#[case] venue: &str, #[case] expected: &[&str]) {
+        assert_eq!(possible_exchanges_for_venue(venue), expected);
     }
 
     #[rstest]
@@ -1717,8 +1739,36 @@ mod tests {
     }
 
     #[rstest]
-    fn test_opra_route_does_not_create_reverse_smart_mapping() {
-        assert_eq!(exchange_to_mic_venue("SMART"), None);
+    #[case("SMART", None)]
+    #[case("COMEX", Some("XCEC"))]
+    #[case("CME", Some("XCME"))]
+    #[case("CBOT", Some("XCBT"))]
+    #[case("NYMEX", Some("XNYM"))]
+    fn test_exchange_to_mic_venue(#[case] exchange: &str, #[case] expected: Option<&str>) {
+        assert_eq!(exchange_to_mic_venue(exchange).as_deref(), expected);
+    }
+
+    #[rstest]
+    fn test_overlapping_symbol_prefixes_resolve_to_the_longest_match() {
+        let contract = Contract {
+            symbol: Symbol::from("SPYG"),
+            security_type: SecurityType::Stock,
+            ..Default::default()
+        };
+
+        // Repeat with independently seeded maps to catch first-match lookup
+        for _ in 0..64 {
+            let overrides = std::collections::HashMap::from([
+                ("SP".to_string(), "XNYS".to_string()),
+                ("SPY".to_string(), "ARCX".to_string()),
+                ("S".to_string(), "XNAS".to_string()),
+            ]);
+
+            assert_eq!(
+                symbol_mic_venue(&contract, &overrides).as_deref(),
+                Some("ARCX")
+            );
+        }
     }
 
     #[rstest]
@@ -1802,6 +1852,28 @@ mod tests {
         assert_eq!(contract.symbol.as_str(), "EUR");
         assert_eq!(contract.currency.as_str(), "USD");
         assert_eq!(contract.local_symbol.as_str(), "EUR.USD");
+    }
+
+    #[rstest]
+    #[case::default_routing(None, "")]
+    #[case::provider_routing(Some("SMART"), "")]
+    #[case::explicit_listing(Some("ARCA"), "ARCA")]
+    fn test_plain_symbol_on_smart_builds_a_stock(
+        #[case] exchange: Option<&str>,
+        #[case] primary_exchange: &str,
+    ) {
+        let instrument_id = InstrumentId::from("SPY.SMART");
+
+        let contract = Symbology::new(SymbologyMethod::Simplified)
+            .contract(instrument_id, exchange)
+            .unwrap();
+
+        assert_eq!(contract.security_type, SecurityType::Stock);
+        assert_eq!(contract.symbol.as_str(), "SPY");
+        assert_eq!(contract.exchange.as_str(), "SMART");
+        assert_eq!(contract.primary_exchange.as_str(), primary_exchange);
+        assert_eq!(contract.currency.as_str(), "");
+        assert_eq!(contract.local_symbol, "");
     }
 
     #[rstest]
@@ -1981,8 +2053,14 @@ mod tests {
     }
 
     #[rstest]
-    fn test_instrument_id_to_ib_contract_parses_raw_stock_symbol() {
-        let instrument_id = InstrumentId::from("AAPL=STK.NASDAQ");
+    #[case::listing("AAPL=STK.NASDAQ", "AAPL", "NASDAQ")]
+    #[case::smart("SPY=STK.SMART", "SPY", "")]
+    fn test_instrument_id_to_ib_contract_parses_raw_stock_symbol(
+        #[case] instrument_id: &str,
+        #[case] local_symbol: &str,
+        #[case] primary_exchange: &str,
+    ) {
+        let instrument_id = InstrumentId::from(instrument_id);
 
         let contract = Symbology::new(SymbologyMethod::Simplified)
             .contract(instrument_id, None)
@@ -1990,8 +2068,8 @@ mod tests {
 
         assert_eq!(contract.security_type, SecurityType::Stock);
         assert_eq!(contract.exchange.as_str(), "SMART");
-        assert_eq!(contract.primary_exchange.as_str(), "NASDAQ");
-        assert_eq!(contract.local_symbol.as_str(), "AAPL");
+        assert_eq!(contract.primary_exchange.as_str(), primary_exchange);
+        assert_eq!(contract.local_symbol, local_symbol);
         assert!(contract.symbol.as_str().is_empty());
     }
 

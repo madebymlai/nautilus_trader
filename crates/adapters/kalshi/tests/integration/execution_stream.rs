@@ -14,7 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
     future::Future,
     rc::Rc,
@@ -31,6 +31,7 @@ use nautilus_common::{
     cache::Cache,
     clients::{DataClient, ExecutionClient},
     clock::VirtualClock,
+    enums::Environment,
     live::runner::{replace_data_event_sender, replace_exec_event_sender, set_exec_event_sender},
     messages::{
         DataEvent, ExecutionEvent,
@@ -41,7 +42,10 @@ use nautilus_common::{
             QueryOrder, SubmitOrder, TradingCommand,
         },
     },
-    msgbus::{publish_instrument, switchboard::get_instrument_topic},
+    msgbus::{
+        self, TypedIntoHandler, publish_instrument,
+        switchboard::{MessagingSwitchboard, get_instrument_topic},
+    },
     testing::wait_until_async,
 };
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
@@ -54,6 +58,7 @@ use nautilus_kalshi::{
     config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
     data::KalshiDataClient,
     execution::KalshiExecutionClient,
+    factories::KalshiExecutionClientFactory,
     http::{
         client::KalshiHttpClient,
         models::{Event, Field, Market},
@@ -63,7 +68,13 @@ use nautilus_kalshi::{
 use nautilus_live::{
     ExecutionClientCore,
     book::conformance::BookStreamChecker,
-    execution::manager::{ExecutionManager, ExecutionManagerConfig},
+    builder::LiveNodeBuilder,
+    config::{LiveExecutionEngineConfig, LiveNodeConfig},
+    execution::{
+        manager::{ExecutionManager, ExecutionManagerConfig},
+        submission::SubmissionRecoveryPolicy,
+    },
+    node::{NodeRunMode, NodeState},
     runner::AsyncRunner,
     testing::ExecutionHarness,
 };
@@ -213,6 +224,7 @@ impl Peer {
             written: tokio::sync::Notify::new(),
             outcome: Mutex::new(String::from("resting")),
             ack_gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            body_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         });
 
         let changes = Arc::new(MutationPeer {
@@ -2671,11 +2683,16 @@ async fn startup_retries_cached_position_mismatch() {
     .unwrap();
 }
 
+#[rstest]
+#[case::older_balance(true)]
+#[case::same_second(false)]
 #[tokio::test]
-async fn cold_recovery_applies_fills_that_land_during_collection() {
+async fn cold_recovery_applies_fills_that_land_during_collection(#[case] stale: bool) {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut peer = Peer::with_timeout(None, 10).await;
         peer.config.ws_timeout_secs = 10;
+        peer.market.lock().unwrap()["close_time"] = "2100-01-01T00:00:00Z".into();
+        peer.limits.lock().unwrap()["usage_tier"] = "expert".into();
         let instrument = bootstrap_instrument();
         let (harness, mut client, mut output, _data) =
             bootstrap_consumer(&peer, &instrument, false);
@@ -2683,6 +2700,8 @@ async fn cold_recovery_applies_fills_that_land_during_collection() {
             .forget_permits(peer.cutoff_gate.available_permits());
 
         let mut fills = Vec::new();
+        let total = Money::from_decimal_exact(dec("0.5501"), Currency::USD()).unwrap();
+        let balances = vec![AccountBalance::new(total, Money::zero(Currency::USD()), total)];
 
         {
             let connect = client.connect();
@@ -2692,9 +2711,47 @@ async fn cold_recovery_applies_fills_that_land_during_collection() {
                 () = peer.cutoff_read.notified() => {},
             }
 
-            filled_bootstrap(&peer, &instrument, false, [Decimal::ZERO; 2]);
-            peer.cutoff_gate
-                .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+            let empty = peer.positions.lock().unwrap().clone();
+            let fill_second = filled_cash_bootstrap(&peer, &instrument);
+            let balance_second = fill_second + i64::from(stale);
+            if stale {
+                peer.balance.lock().unwrap()["updated_ts"] = (fill_second - 1).into();
+                peer.cutoff_gate.add_permits(1);
+
+                tokio::select! {
+                    biased;
+                    result = &mut connect => panic!("connect completed with stale cash: {result:?}"),
+                    event = output.recv() => panic!("stale cash recovery emitted an event: {event:?}"),
+                    () = peer.cutoff_read.notified() => {},
+                }
+                assert_eq!(peer.balance_reads.load(Ordering::SeqCst), 3);
+
+                let orders = std::mem::replace(&mut *peer.orders.lock().unwrap(), json!({"orders": [], "cursor": ""}));
+                let fills = std::mem::replace(&mut *peer.fills.lock().unwrap(), json!({"fills": [], "cursor": ""}));
+                let positions = std::mem::replace(&mut *peer.positions.lock().unwrap(), empty);
+                peer.balance.lock().unwrap()["updated_ts"] = (fill_second - 1).into();
+                peer.cutoff_gate.add_permits(1);
+
+                tokio::select! {
+                    biased;
+                    result = &mut connect => panic!("connect completed with stale cash on retry: {result:?}"),
+                    event = output.recv() => panic!("stale cash retry emitted an event: {event:?}"),
+                    () = peer.cutoff_read.notified() => {},
+                }
+                assert_eq!(peer.balance_reads.load(Ordering::SeqCst), 5);
+                assert!(harness.cache().borrow().account(&peer.config.account_id).is_none());
+                *peer.orders.lock().unwrap() = orders;
+                *peer.fills.lock().unwrap() = fills;
+                *peer.positions.lock().unwrap() = positions;
+            }
+
+            {
+                let mut balance = peer.balance.lock().unwrap();
+                balance["balance_dollars"] = "0.5501".into();
+                balance["updated_ts"] = balance_second.into();
+            }
+
+            peer.cutoff_gate.add_permits(1);
 
             loop {
                 tokio::select! {
@@ -2703,7 +2760,13 @@ async fn cold_recovery_applies_fills_that_land_during_collection() {
                     event = output.recv() => match event.unwrap() {
                         ExecutionEvent::Report(ExecutionReport::Fill(fill)) => fills.push(fill.trade_id),
                         event @ ExecutionEvent::Account(_) => {
-                            account(event, harness.cache());
+                            std::future::poll_fn(|cx| {
+                                assert!(connect.as_mut().poll(cx).is_pending());
+                                Poll::Ready(())
+                            }).await;
+                            let state = account(event, harness.cache());
+                            assert_eq!(state.balances, balances);
+                            assert_eq!(state.ts_event.as_seconds(), u64::try_from(balance_second).unwrap());
                         }
                         _ => {}
                     }
@@ -2712,6 +2775,118 @@ async fn cold_recovery_applies_fills_that_land_during_collection() {
         }
 
         assert_eq!(fills, vec![TradeId::from("fill-a"), TradeId::from("fill-b")]);
+        assert!(client.is_connected());
+
+        let order = native_order(&harness, "cold-recovery-order", OrderSide::Buy, false);
+        harness
+            .cache()
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(harness.client_id()), false)
+            .unwrap();
+        let cmd = SubmitOrder::from_order(
+            &order,
+            harness.trader_id(),
+            Some(harness.client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        );
+        client.submit_order(cmd).unwrap();
+        peer.submissions.written.notified().await;
+
+        {
+            let writes = peer.submissions.writes.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0]["client_order_id"], "cold-recovery-order");
+        }
+
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cold_recovery_checks_cash_until_the_account_is_cached() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.limits.lock().unwrap()["usage_tier"] = "expert".into();
+        let instrument = bootstrap_instrument();
+        let (harness, mut client, mut output, _data) =
+            bootstrap_consumer(&peer, &instrument, false);
+        let market = peer.market_gate.acquire().await.unwrap();
+        peer.cutoff_gate
+            .forget_permits(peer.cutoff_gate.available_permits());
+
+        {
+            let connect = client.connect();
+            tokio::pin!(connect);
+            tokio::select! {
+                result = &mut connect => panic!("connect completed before recovery collection: {result:?}"),
+                () = peer.cutoff_read.notified() => {},
+            }
+            let next_pass = peer.cutoff_read.notified();
+            tokio::pin!(next_pass);
+            next_pass.as_mut().enable();
+            peer.cutoff_gate.add_permits(1);
+
+            let initial = tokio::select! {
+                result = &mut connect => panic!("connect completed before account observation: {result:?}"),
+                event = output.recv() => event.unwrap(),
+            };
+            assert!(matches!(&initial, ExecutionEvent::Account(state) if state.info.is_some()));
+
+            tokio::select! {
+                result = &mut connect => panic!("connect completed before account observation: {result:?}"),
+                () = &mut next_pass => {},
+            }
+            let fill_second = filled_cash_bootstrap(&peer, &instrument);
+
+            {
+                let mut balance = peer.balance.lock().unwrap();
+                balance["balance_dollars"] = "0.5501".into();
+                balance["updated_ts"] = fill_second.into();
+            }
+
+            peer.cutoff_gate.add_permits(1);
+
+            tokio::select! {
+                result = &mut connect => panic!("connect completed before definition lookup: {result:?}"),
+                () = peer.market_read.notified() => {},
+            }
+
+            let fill_second = u64::try_from(fill_second).unwrap();
+            let initial = account(initial, harness.cache());
+            assert!(initial.ts_event.as_seconds() < fill_second);
+
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(10)).await;
+            std::future::poll_fn(|cx| {
+                assert!(connect.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }).await;
+
+            tokio::time::resume();
+            drop(market);
+
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut connect => panic!("connect accepted the superseded account: {result:?}"),
+                    event = output.recv() => {
+                        if let event @ ExecutionEvent::Account(_) = event.unwrap() {
+                            let state = account(event, harness.cache());
+                            assert_eq!(state.balances[0].total.as_decimal(), dec("0.5501"));
+                            assert_eq!(state.ts_event.as_seconds(), fill_second);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            connect.await.unwrap();
+        }
+
         assert!(client.is_connected());
         client.disconnect().await.unwrap();
     })
@@ -3601,6 +3776,19 @@ fn filled_bootstrap(peer: &Peer, instrument: &BinaryOption, short: bool, fees: [
         json!({"market_positions": [position], "event_positions": [], "cursor": ""});
 }
 
+fn filled_cash_bootstrap(peer: &Peer, instrument: &BinaryOption) -> i64 {
+    filled_bootstrap(peer, instrument, false, [Decimal::ZERO; 2]);
+    let mut fills = peer.fills.lock().unwrap();
+    let fills = fills["fills"].as_array_mut().unwrap();
+    for fill in &mut *fills {
+        fill["yes_price_dollars"] = "0.6000".into();
+        fill["no_price_dollars"] = "0.4000".into();
+    }
+
+    let ts: jiff::Timestamp = fills[1]["created_time"].as_str().unwrap().parse().unwrap();
+    ts.as_second()
+}
+
 fn bootstrap_consumer(
     peer: &Peer,
     instrument: &BinaryOption,
@@ -3759,6 +3947,7 @@ struct SubmissionPeer {
     written: tokio::sync::Notify,
     outcome: Mutex<String>,
     ack_gate: Arc<tokio::sync::Semaphore>,
+    body_gate: Arc<tokio::sync::Semaphore>,
 }
 
 impl SubmissionPeer {
@@ -3798,6 +3987,13 @@ impl SubmissionPeer {
 
         let (status, body) = match mode.as_str() {
             "unknown" => (503, fixtures["error"].to_string()),
+            "rate-limited-json" => (
+                429,
+                json!({"error": {"code": "too_many_requests"}}).to_string(),
+            ),
+            "rate-limited-empty" => (429, String::new()),
+            "rate-limited-truncated" | "rate-limited-bad-gzip" => (429, "x".to_owned()),
+            "rate-limited-delayed" => (429, "{}".to_owned()),
             "post_only" => (400, fixtures["reject_post_only"].to_string()),
             "reject" => (400, fixtures["reject_balance"].to_string()),
             "duplicate" => (409, fixtures["reject_duplicate"].to_string()),
@@ -3805,13 +4001,35 @@ impl SubmissionPeer {
         };
 
         let gate = Arc::clone(&self.ack_gate);
+        let body_gate = Arc::clone(&self.body_gate);
+
         tokio::spawn(async move {
             let permit = gate.acquire().await.unwrap();
             permit.forget();
-            let response = format!(
-                "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+
+            if mode == "disconnect" {
+                return;
+            }
+
+            let (length, encoding) = match mode.as_str() {
+                "rate-limited-truncated" => (5, ""),
+                "rate-limited-bad-gzip" => (body.len(), "Content-Encoding: gzip\r\n"),
+                _ => (body.len(), ""),
+            };
+            let headers = format!(
+                "HTTP/1.1 {status} Response\r\nContent-Length: {length}\r\n{encoding}Connection: close\r\n\r\n"
             );
+
+            if mode == "rate-limited-delayed" {
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                // Keep the body withheld until the test releases it: the
+                // rejection must come from the 429 headers alone.
+                let _body_permit = body_gate.acquire().await.unwrap();
+                let _ = stream.write_all(body.as_bytes()).await;
+                return;
+            }
+
+            let response = headers + &body;
             let _ = stream.write_all(response.as_bytes()).await;
         });
     }
@@ -4123,6 +4341,179 @@ async fn native_gtc_reserves_exact_funds_and_reconnects_without_replay(
 
 fn dec(value: &str) -> Decimal {
     value.parse().unwrap()
+}
+
+#[rstest]
+#[case::structured("rate-limited-json")]
+#[case::empty("rate-limited-empty")]
+#[case::truncated("rate-limited-truncated")]
+#[case::bad_gzip("rate-limited-bad-gzip")]
+#[case::delayed("rate-limited-delayed")]
+#[case::lost_response("disconnect")]
+#[tokio::test]
+async fn single_submit_429_and_lost_response_recovery_at_shutdown(#[case] mode: &str) {
+    // A LiveNode owns process-wide runtime state
+    static NODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _node = NODE.lock().await;
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::new(None).await;
+        {
+            let mut market = peer.market.lock().unwrap();
+            market["open_time"] = "2020-01-01T00:00:00Z".into();
+            market["close_time"] = "2100-01-01T00:00:00Z".into();
+        }
+        *peer.submissions.outcome.lock().unwrap() = mode.into();
+        let account_id = peer.config.account_id;
+        let trader_id = "TEST-001".into();
+        let config = LiveNodeConfig {
+            environment: Environment::Live,
+            trader_id,
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: false,
+                inflight_check_interval_ms: 200,
+                inflight_check_threshold_ms: 500,
+                inflight_check_retries: 5,
+                submission_recovery_policy: SubmissionRecoveryPolicy::RetainUnresolved,
+                ..Default::default()
+            },
+            delay_post_stop: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .add_exec_client(
+                None,
+                Box::new(KalshiExecutionClientFactory::new()),
+                Box::new(peer.config.clone()),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let cache = node.kernel().cache.clone();
+        let engine = Rc::downgrade(&node.kernel().exec_engine);
+        let handle = node.handle();
+        let instrument = bootstrap_instrument();
+        let id = ClientOrderId::from(mode);
+        let client = *KALSHI_CLIENT_ID;
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader_id)
+            .strategy_id(StrategyId::from("NATIVE-001"))
+            .instrument_id(instrument.id)
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.25"))
+            .price(Price::from("0.600000"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        cache.borrow_mut().add_instrument(instrument.into()).unwrap();
+        let queries = Rc::new(Cell::new(0));
+        let status = || cache.borrow().order(&id).unwrap().status();
+        let locked = || {
+            let cache = cache.borrow();
+            let account = cache.account(&account_id).unwrap();
+            account.last_event().unwrap().balances[0].locked.as_decimal()
+        };
+        let driver = async {
+            wait_until_async(|| async { handle.is_running() }, Duration::from_secs(8)).await;
+            msgbus::register_trading_command_endpoint(
+                MessagingSwitchboard::exec_engine_execute(),
+                TypedIntoHandler::from({
+                    let queries = queries.clone();
+                    move |command: TradingCommand| {
+                        if matches!(&command, TradingCommand::QueryOrder(q) if q.client_order_id == id) {
+                            queries.set(queries.get() + 1);
+                        }
+                        engine.upgrade().unwrap().borrow().execute(command);
+                    }
+                }),
+            );
+            msgbus::send_trading_command(
+                MessagingSwitchboard::exec_engine_queue_execute(),
+                TradingCommand::SubmitOrder(SubmitOrder::from_order(
+                    &order,
+                    trader_id,
+                    Some(client),
+                    None,
+                    UUID4::new(),
+                    get_atomic_clock_realtime().get_time_ns(),
+                )),
+            );
+            peer.submissions.written.notified().await;
+            wait_until_async(
+                || async { status() == OrderStatus::Submitted && locked() == dec("0.75") },
+                Duration::from_secs(2),
+            )
+            .await;
+            peer.submissions.ack_gate.add_permits(1);
+
+            if mode == "rate-limited-delayed" {
+                // The body stays withheld until the order is Rejected and the
+                // locked cash is zero: the rejection must come from the 429
+                // headers alone, before any body arrives.
+                wait_until_async(
+                    || async { status() == OrderStatus::Rejected && locked() == Decimal::ZERO },
+                    Duration::from_secs(5),
+                )
+                .await;
+                peer.submissions.body_gate.add_permits(1);
+            }
+
+            if mode == "disconnect" {
+                wait_until_async(|| async { queries.get() > 0 }, Duration::from_secs(3)).await;
+                assert_eq!(status(), OrderStatus::Submitted);
+                let fixtures = serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+                let request = peer.submissions.writes.lock().unwrap()[0].clone();
+                SubmissionPeer::create(&request, &fixtures, &peer.orders, "resting", "late-order");
+                wait_until_async(|| async { status() == OrderStatus::Accepted }, Duration::from_secs(7)).await;
+            } else {
+                // Allow the node to run all five inflight checks and exhaust the original budget
+                tokio::time::sleep(Duration::from_millis(3_500)).await;
+            }
+
+            handle.stop();
+        };
+
+        let (shutdown, ()) = tokio::join!(node.run_with_mode(NodeRunMode::Hosted), driver);
+        assert_eq!(node.state(), NodeState::Stopped);
+        let writes = peer.submissions.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0]["client_order_id"], id.as_str());
+        let cache = cache.borrow();
+        let order = cache.order(&id).unwrap();
+        let inflight = cache.orders_inflight_count(None, None, None, None, None);
+        eprintln!(
+            "id={id} posts={} status={:?} queries={} inflight={inflight} locked={} shutdown={shutdown:?}",
+            writes.len(),
+            order.status(),
+            queries.get(),
+            locked()
+        );
+        let mut events = order.events().into_iter().skip(1);
+        assert!(matches!(events.next(), Some(OrderEventAny::Submitted(_))));
+        if mode == "disconnect" {
+            assert!(queries.get() > 0);
+            assert_eq!(order.venue_order_id(), Some("late-order".into()));
+            assert!(matches!(events.next(), Some(OrderEventAny::Accepted(_))));
+        } else {
+            assert_eq!(order.status(), OrderStatus::Rejected);
+            assert_eq!(queries.get(), 0);
+            assert_eq!(inflight, 0);
+            assert_eq!(cache.orders_open_count(None, None, None, None, None), 0);
+            assert_eq!(cache.orders_active_local_count(None, None, None, None, None), 0);
+            let Some(OrderEventAny::Rejected(rejection)) = events.next() else {
+                panic!("expected OrderRejected for {id}");
+            };
+            assert_eq!(rejection.client_order_id, id);
+            assert_eq!(rejection.reason.as_str(), "rate limited (HTTP 429)");
+            assert!(!rejection.due_post_only);
+            assert_eq!(locked(), Decimal::ZERO);
+        }
+        assert!(events.next().is_none());
+        shutdown.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[rstest]
@@ -8030,46 +8421,70 @@ async fn native_closed_order_changes_are_denied_before_dispatch(
     .unwrap();
 }
 
+#[rstest]
+#[case::buy_first([("stop-buy", OrderSide::Buy), ("stop-sell", OrderSide::Sell)])]
+#[case::sell_first([("stop-sell", OrderSide::Sell), ("stop-buy", OrderSide::Buy)])]
 #[tokio::test]
-async fn native_individual_cancels_drain_both_orders_across_readiness_invalidation() {
+async fn native_individual_cancels_drain_both_orders_across_readiness_invalidation(
+    #[case] submissions: [(&str, OrderSide); 2],
+) {
     tokio::time::timeout(Duration::from_secs(25), async {
         let peer = Peer::with_timeout(None, 10).await;
         peer.balance.lock().unwrap()["balance_dollars"] = "3.0001".into();
         peer.submissions.ack_gate.add_permits(2);
-        peer.changes.ack_gate.add_permits(2);
         let (harness, mut output, _data) = native_consumer(&peer).await;
         let mut orders = Vec::new();
 
-        for (name, side) in [("stop-buy", OrderSide::Buy), ("stop-sell", OrderSide::Sell)] {
+        let connected = || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        };
+
+        for (name, side) in submissions {
             let order = native_order(&harness, name, side, false);
             let id = order.client_order_id();
             native_submit(&harness, &order, None);
             native_wait(&mut output, || {
-                let connected = harness
-                    .exec_engine()
-                    .borrow()
-                    .get_client(&harness.client_id())
-                    .unwrap()
-                    .is_connected();
-                native_status(&harness, id) == OrderStatus::Accepted && connected
+                native_status(&harness, id) == OrderStatus::Accepted && connected()
             })
             .await;
 
             orders.push(harness.cache().borrow().order(&id).unwrap().clone());
         }
 
-        for order in &orders {
-            native_cancel(&harness, order);
+        let recovery = peer.cutoff_read.notified();
+        peer.cutoff_gate
+            .forget_permits(peer.cutoff_gate.available_permits());
+        recovery.await;
+        assert!(connected());
+
+        let first_write = peer.changes.written.notified();
+        native_cancel(&harness, &orders[0]);
+        first_write.await;
+        assert!(!connected());
+
+        let second_write = peer.changes.written.notified();
+        native_cancel(&harness, &orders[1]);
+        second_write.await;
+
+        {
+            let writes = peer.changes.writes.lock().unwrap();
+            assert_eq!(writes.len(), orders.len());
+
+            for (wire, order) in writes.iter().zip(&orders) {
+                assert_change_wire(wire, "cancel", order, 0);
+            }
         }
 
-        let events = native_wait(&mut output, || {
-            let connected = harness
-                .exec_engine()
-                .borrow()
-                .get_client(&harness.client_id())
-                .unwrap()
-                .is_connected();
+        peer.changes.ack_gate.add_permits(2);
+        peer.cutoff_gate
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
 
+        let events = native_wait(&mut output, || {
             for order in &orders {
                 let cached = harness
                     .cache()
@@ -8085,12 +8500,11 @@ async fn native_individual_cancels_drain_both_orders_across_readiness_invalidati
 
             orders.iter().all(|order| {
                 native_status(&harness, order.client_order_id()) == OrderStatus::Canceled
-            }) && connected
+            }) && connected()
         })
         .await;
 
-        let writes = peer.changes.writes.lock().unwrap().clone();
-        assert_eq!(writes.len(), 2);
+        assert_eq!(peer.changes.writes.lock().unwrap().len(), 2);
         assert_eq!(events.len(), 2);
 
         for order in &orders {
@@ -8099,13 +8513,6 @@ async fn native_individual_cancels_drain_both_orders_across_readiness_invalidati
                 events
                     .iter()
                     .filter(|event| matches!(event, OrderEventAny::Canceled(event) if event.client_order_id == id))
-                    .count(),
-                1
-            );
-            assert_eq!(
-                writes
-                    .iter()
-                    .filter(|(target, _)| target.contains(&order.venue_order_id().unwrap().to_string()))
                     .count(),
                 1
             );
@@ -8325,7 +8732,7 @@ async fn native_change_wire_and_final_state(
         let writes = peer.changes.writes.lock().unwrap().clone();
         assert_eq!(writes.len(), 1);
 
-        assert_change_wire(&writes[0], mode, &order, subaccount);
+        assert_change_wire(&writes[0], mode, &cached, subaccount);
         assert_eq!(
             peer.submissions.writes.lock().unwrap()[0]["subaccount"],
             subaccount
@@ -8375,13 +8782,13 @@ async fn native_change_wire_and_final_state(
 
 fn assert_change_wire(wire: &(String, String), mode: &str, order: &OrderAny, subaccount: u32) {
     let side = order.order_side();
-
     if mode == "cancel" {
+        let venue_order_id = order.venue_order_id().unwrap();
         assert_eq!(
             *wire,
             (
                 format!(
-                    "DELETE /portfolio/events/orders/native-1?subaccount={subaccount}&exchange_index=3&market_ticker={} HTTP/1.1",
+                    "DELETE /portfolio/events/orders/{venue_order_id}?subaccount={subaccount}&exchange_index=3&market_ticker={} HTTP/1.1",
                     order.instrument_id().symbol
                 ),
                 String::new()

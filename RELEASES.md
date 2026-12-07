@@ -11,19 +11,35 @@ Released on TBD (UTC).
 - Added Aperiodic aggregate discovery, history, and live data for Binance USD-M, OKX, and Hyperliquid
 - Added Aperiodic all-symbol WebSocket subscriptions in Rust and Python for entitled plans
 - Added Architect AX index price subscriptions
+- Added Hyperliquid `instrument_provider` filters by market type, base, quote, and symbol
 
 ### Breaking Changes
 
+- Changed backtest and live runs to queue actor, strategy, and execution algorithm callbacks; calls return before them
+- Changed handlers to read a cache that can hold later events; use the event payload for what the event did
+- Changed `Trader::add_py_execution_algorithm_instance` to drop `wrapper`; call `set_python_instance` first
+- Changed `PyExecutionAlgorithm` actor and algorithm traits to `PyExecutionAlgorithmInner`; use it in trait bounds
+- Changed Python components to reject most direct Rust lifecycle, state, market exit, and order list calls; use `Trader`
 - Removed Architect AX `AxInstrument.state`; use `delisted_at` for delisting and `InstrumentStatus` for trading state
 - Changed Architect AX `AxPosition` and `AxPerSymbolRisk` to require `signed_cost_basis`; `signed_notional` is optional
+- Changed blockchain `HyperSyncClient::current_block` to return `Result`. Handle height lookup errors
+- Changed Bybit startup to require a successful configured `margin_mode` request and read back the
+  account mode. Startup fails on a read error or a mismatch. Leave `margin_mode` unset to keep the
+  current mode. Portfolio margin skips the Rust `futures_leverages` setting
 - Changed Deribit `DeribitHttpError` to add `retry_after` and retry-control variants. Update exhaustive matches
 - Changed Deribit `parse_position_status_report` to return `Result` for an unknown direction or zero-rounded size
 - Changed Kalshi to leave funding and trading status checks to the venue; expect `OrderRejected`, not `OrderDenied`
 - Changed Lighter `DAY` orders to expire at UTC midnight. Submit at least five minutes and one second
   before midnight and use matching expiries across nonzero-expiry legs in native order groups
 - Changed price-derived and Kraken L3 order IDs in non-AES builds. Use Kraken L3 snapshots and deltas from one version
+- Changed built-in Redis ingress to reject `AccountState`. Use custom ingress with account authorization
 
 ### Security
+
+- Fixed Redis ingress accepting account updates from writers without authority over the target account
+- Fixed Aperiodic history downloads accepting signed URLs for untrusted hosts
+- Fixed Architect AX exposing session tokens in authentication errors and logs
+- Fixed Databento Historical requests following redirects. Use a `historical_base_url` that answers requests directly
 
 ### Fixes
 
@@ -31,6 +47,8 @@ Released on TBD (UTC).
 - Fixed backtest reset carrying order ID counters and runtime state across runs (#5806), thanks @costajohnt and @sronix
 - Fixed simulated order liquidity reporting to match recorded fills, including sandbox orders restored on startup
 - Fixed `LiveNode` disposal hanging when Redis cache writes stall (#5737)
+- Fixed continuous order reconciliation stalling live dispatch and shutdown under sustained execution traffic
+- Fixed PostgreSQL cache failing to persist trailing stop orders (#5808), thanks for reporting @ramzitannous
 - Fixed Redis message-bus workers staying active after asynchronous close
 - Fixed replay when the snapshot covers a legacy flip fill and Redis already holds the replacement
 - Fixed duplicate Redis position writes when replaying legacy flip openings and ignored fills
@@ -45,8 +63,14 @@ Released on TBD (UTC).
 - Fixed blockchain reconnect keeping a stale in-flight slot that blocked new transactions
 - Fixed blockchain HyperSync block feed stopping after height, request, or malformed-block failures
 - Fixed blockchain HyperSync DEX event feed not starting after its initial height request fails
+- Fixed blockchain HyperSync live feeds starting at genesis when the height response omits the height
+- Fixed blockchain live pool events waiting indefinitely for skipped or missed HyperSync blocks
+- Fixed missing DEX, chain, and block context in blockchain pool-creation parser errors
+- Fixed blockchain pool snapshot height failures stopping live data
+- Fixed missing HyperSync fallback after blockchain RPC subscription failures for `SubscribeBlocks`
 - Fixed Bybit duplicate `OrderAccepted` for reconciled orders that are later canceled or filled
 - Fixed Bybit portfolio margin account state missing USD margin and WebSocket Spot order locks
+- Fixed Bybit re-tracking closed orders after reconciliation or fast fills and missing newer WebSocket amendments
 - Fixed Deribit data and execution repeated connect reporting ready while the WebSocket is reconnecting
 - Fixed Deribit execution startup reporting ready before the engine has the account
 - Fixed Deribit startup reconciliation missing instrument definitions for open orders and positions
@@ -58,8 +82,11 @@ Released on TBD (UTC).
 - Fixed ExecTester one-shot limit repricing to use the instrument tick scheme
 - Fixed Derive fallback cancels affecting orders on other instruments that share the same label
 - Fixed Hyperliquid order queries inferring fills without fees when a matching fill's fee is outside the `Money` range
+- Fixed Hyperliquid open-order checks inferring fills without recovering available venue trades and fees
 - Fixed Kalshi market data stalls during periodic metadata refresh (#5726), thanks for reporting @wangschien
 - Fixed Kalshi order submissions denied during account recovery (#5811), thanks for reporting @wangschien
+- Fixed Kalshi cold startup accepting cash updated in an earlier second than a fill during startup
+- Fixed OKX REST order amendments retrying after ambiguous HTTP failures
 - Fixed Polymarket stale tick sizes after Gamma refreshes, reconnects, and resets (#5776), thanks @SoYuCry
 - Fixed Polymarket market orders using stale ticks and market BUY sizing that understated taker fees
 
@@ -72,18 +99,36 @@ Released on TBD (UTC).
 - Improved Derive market orders to price from the cached quote without a REST request
 - Improved Derive single-instrument ticker requests to use `public/get_ticker`
 - Upgraded Rust (MSRV) to 1.100.1
+- Upgraded `cargo-binstall` tool to v1.29.0
 - Upgraded `cargo-deny` tool to v0.22.2
-- Upgraded `prek` tool to v0.5.12
+- Upgraded `prek` tool to v0.6.0
+- Upgraded `uv` tool and pre-commit hook to v0.13.10
+- Upgraded `shfmt` pre-commit hook to v3.15.0
+- Upgraded `typos` pre-commit hook to v1.53.0
 - Upgraded `zizmor` pre-commit hook to v1.33.1
 - Upgraded `ahash` crate to v0.8.15
-- Upgraded `blake3` crate to v1.8.8
+- Upgraded `alloy` crate to v2.7.0
+- Upgraded `blake3` crate to v1.8.9
+- Upgraded `bollard` crate to v0.22.0
+- Upgraded `http` crate to v1.6.0
+- Upgraded `redb` crate to v5.0.1
+- Upgraded `rstest` crate to v0.29.1
+- Upgraded `rustls` crate to v0.23.48
+- Upgraded `sysinfo` crate to v0.40.5
 - Upgraded `toml` crate to v1.2.3
-- Upgraded `ty` package (dev) to v0.0.108
+- Upgraded `plotly` package to v7.2.0
+- Upgraded `polars` package (dev) to v2.2.0
+- Upgraded `ty` package (dev) to v0.0.113
+- Upgraded `uvicorn` package (test) to v0.55.0
 
 ### Documentation Updates
 
+- Added the Callback Queueing guide for handler order, observable state, limits, and failures
 - Clarified pre-fill and activation checks for bracket orders in the execution test specification
 - Clarified Deribit recovery behavior for multiple non-grouped book channels on one instrument
+- Clarified Deribit order modification and cancellation behavior during speed bumps
+- Updated the Kalshi data tester examples to request definitions for the configured demo markets
+- Documented authenticated SSH forwarding for Databento Live connections
 
 ### Deprecations
 

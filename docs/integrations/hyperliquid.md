@@ -375,8 +375,9 @@ allows qualified deployers to launch permissionless perp dexes on Hyperliquid. T
 include equities (TSLA, NVDA, AAPL), commodities (gold, crude oil), indices (S&P 500), and
 pre-IPO tokens (SpaceX, OpenAI).
 
-At `LiveNode` connect, `allPerpMetas` loads standard perpetuals and every HIP-3 dex without extra
-configuration. The data client has no per-dex filter; strategies select markets by `instrument_id`.
+At `LiveNode` connect, the data client queries `allPerpMetas` for standard perpetuals and every HIP-3 dex.
+Use [instrument filters](#instrument-loading) to choose which markets the node loads.
+Strategies select markets by `instrument_id`.
 
 Direct `HyperliquidHttpClient` calls exclude HIP-3 dexes unless you opt in:
 
@@ -453,7 +454,7 @@ size. The clamp applies only when the `userFills` history is complete and under 
 Otherwise the adapter keeps the venue's quantity, and reconciliation can infer the missing fill.
 
 For this clamp, a single-order lookup fetches `userFills` only for a reduce-only order reported `Filled`.
-`QueryOrder` also reads fill history for [eligible ordinary filled orders](#order-fill-recovery).
+`QueryOrder` and `GenerateOrderStatusReport` also read fill history for [eligible ordinary filled orders](#order-fill-recovery).
 
 #### Command and direct requests
 
@@ -702,12 +703,51 @@ Each named outcome's description refers to its parent with `index:N`; each side 
 
 ## Instrument loading
 
-At connect, the data client loads spot markets, standard perpetuals, every HIP-3 dex, and HIP-4 side tokens.
-It has no product or symbol filter; strategies select instruments through their own `instrument_id` configuration.
+By default, the data client loads spot markets, standard perpetuals, every HIP-3 dex, and HIP-4 side
+tokens. Set `HyperliquidDataClientConfig.instrument_provider` to scope the instruments available to the node.
+Hyperliquid reads only `InstrumentProviderConfig.filters`. To select individual markets, use `symbols`.
 
-The loader includes canonical and non-canonical pairs from `spotMeta.universe`. It caches canonical pairs
-first so balances and fills identified by base token resolve to the canonical instrument. Later definitions
-with a colliding Nautilus symbol are dropped with a warning and cannot be traded.
+```python
+from nautilus_trader.adapters.hyperliquid import HyperliquidDataClientConfig
+from nautilus_trader.config import InstrumentProviderConfig
+
+config = HyperliquidDataClientConfig(
+    instrument_provider=InstrumentProviderConfig(
+        filters={"market_types": ["perp", "perp_hip3"], "quotes": "USDC"},
+    ),
+)
+```
+
+| Filter         | Values                                                                                              |
+| -------------- | --------------------------------------------------------------------------------------------------- |
+| `market_types` | `perp` (standard), `perp_hip3`, `spot`, or `outcome` (HIP-4).                                       |
+| `kinds`        | Alias for `market_types`, used when `market_types` is omitted or empty.                             |
+| `bases`        | Base currency codes such as `BTC` or `xyz:TSLA` for HIP-3. HIP-4 side tokens have no base currency. |
+| `quotes`       | Quote currency codes such as `USDC` or `USDH`. Use the dex collateral currency for perps.           |
+| `symbols`      | Nautilus symbols such as `BTC-USD-PERP` or `xyz:TSLA-USD-PERP`, without the venue suffix.           |
+
+Each filter accepts a string or a list of strings and matches case-insensitively. An instrument must match
+one value in every active filter. Omitted filters and empty lists impose no restriction. A configuration
+that matches no instruments loads an empty catalog.
+
+In Python, use a list for multiple values. A `None`, `set`, or `frozenset` value inside `filters` becomes
+a string and can produce an empty catalog. Omit an inactive filter key or pass an empty list. For example,
+use `{"kinds": "spot"}` to load spot markets.
+
+Bootstrap, periodic refresh, and instrument requests apply the filters after fetching venue metadata.
+Requests with both `start` and `end` unset also publish new or changed matching definitions. A request
+for an excluded instrument returns a failed completion.
+
+When refreshed metadata stops matching, the instrument leaves catalog replay and the all-dex context
+feed. Existing subscriptions retain their parsing context. A filter exclusion does not signal a
+venue removal.
+
+Include instruments with open orders or positions covered by startup reconciliation. An unresolved
+report can prevent startup. See [instrument availability](../concepts/execution/reconciliation.md#instrument-availability).
+
+The loader includes canonical and non-canonical pairs from `spotMeta.universe`. A spot balance identified
+by its base token resolves to the canonical pair when available, then to the pair with the lowest venue
+index. Later definitions with a colliding Nautilus symbol are dropped with a warning and cannot be traded.
 
 Each data connection owns one refresh task. It refetches the universe `update_instruments_interval_mins`
 minutes after connect and after each completed pass. Disconnect, reset, and stop cancel it, including an
@@ -715,12 +755,15 @@ in-progress fetch. Reconnect loads the universe again and starts a new task.
 
 Each refresh:
 
-- Publishes new or materially changed definitions; unchanged definitions are not republished.
-- Updates the execution client's asset indexes and precision mappings, so new markets and changed definitions
-  take effect without a restart.
+- Publishes new or materially changed matching definitions.
+- Passes those updates to the execution client for its asset indexes and precision mappings.
 
-`RequestInstrument` and `RequestInstruments` also refetch the whole universe and publish new or changed definitions.
-Set `update_instruments_interval_mins=0` to disable periodic refresh; requests and reconnects still refetch it.
+Set `update_instruments_interval_mins=0` to disable periodic refresh for the data client. Data requests
+and reconnects still fetch metadata.
+
+The execution client loads its private instrument catalog at bootstrap and refreshes definitions for
+its configured products every minute, independently of the data filters. Account activity before a
+new market is discovered can leave execution reports incomplete until the next refresh.
 
 Submitting for a symbol the execution client has never loaded is denied with
 `INSTRUMENT_NOT_FOUND`.
@@ -1011,8 +1054,8 @@ def on_data(self, data: CustomData) -> None:
 
 #### All dex asset contexts
 
-`HyperliquidAllDexsAssetCtxs` aggregates the whole feed. Subscribe once and filter its normalized entries;
-there is no topic per instrument. The table describes the Rust types:
+`HyperliquidAllDexsAssetCtxs` aggregates contexts for loaded perpetuals on one topic. Subscribe once and
+filter its normalized entries by instrument ID. The table describes the Rust types:
 
 | Field             | Type                              | Description                                                                |
 | ----------------- | --------------------------------- | -------------------------------------------------------------------------- |
@@ -1721,7 +1764,8 @@ Upstream references:
 
 ## Order fill recovery
 
-`QueryOrder` recovers missed venue fills before forwarding a fully filled order's status report.
+`QueryOrder` and `GenerateOrderStatusReport` can recover missed venue fills for a fully filled order.
+Periodic open-order checks use `GenerateOrderStatusReport` for single-order lookups.
 
 ### Eligible orders
 
@@ -1729,7 +1773,9 @@ Recovery requires all of these conditions:
 
 - The order is a cached ordinary limit order sized in base currency and tracked by this client
   since submission, without reduce-only behavior or contingent relationships.
-- At query start, it has no modification history, no pending modify, and no applied fills.
+- At query start, it has no modification history or pending modify.
+- `QueryOrder` starts recovery only if the order has no applied fills. `GenerateOrderStatusReport`
+  can also recover a partially filled order if its cached fills match the venue trades.
 - At query start, it is open with one venue order ID, or submitted with none because its acceptance
   never arrived.
 - The venue reports the same order as `Filled`, with quantity and filled quantity equal to its
@@ -1742,19 +1788,24 @@ valid fill identities, complete unique-trade coverage, and no precision loss in 
 price, or fee. Identical records count once; conflicting records for one trade ID reject recovery.
 Complete coverage permits recovery even at the 2,000-fill response cap.
 
-The adapter emits validated fills in chronological order, then the ordinary status report. It discards them
-if the order binds to a different venue order ID than the report's, its terms change during the history read,
-or a modify is pending afterward.
-Engine deduplication handles live fills arriving during the request.
+The adapter emits validated fills in chronological order. `QueryOrder` then forwards the status report.
+`GenerateOrderStatusReport` returns an error after emitting the fills so reconciliation cannot infer
+fills while those events are queued. Open-order checks log this deferral as a targeted query warning.
+
+The adapter discards recovered fills if the order changes venue order ID or terms during the history
+read, or if a modify is pending afterward. `QueryOrder` still forwards the status in these cases.
+`GenerateOrderStatusReport` defers the lookup if the order changes or closes during the request,
+or if a concurrent fill conflicts with the recovered trades. If fills already booked before the lookup
+conflict with the recovered trades, the adapter falls back to the status alone. Engine deduplication
+handles matching live fills that arrive during the request.
 
 If the order passes these checks, an out-of-range commission on a matching fill causes the adapter
-to log the error and withhold the `Filled` report. A later query can recover the fills if the venue
+to log the error and withhold the `Filled` report. A later lookup can recover the fills if the venue
 returns valid commissions.
 
-For other recovery failures, the adapter forwards the status without recovery fills. This includes
-unavailable history, incomplete coverage, and rows for any order that the adapter cannot decode,
-resolve to an instrument, or convert to a report. Any inferred fill has no commission (see
-[Inferred-fill commissions](#inferred-fill-commissions)).
+Other fill-history failures fall back to the status alone. Examples include unavailable history,
+incomplete coverage, and rows for any order that the adapter cannot decode, resolve to an instrument,
+or convert to a report. Any inferred fill has no commission (see [Inferred-fill commissions](#inferred-fill-commissions)).
 
 ### Fees
 
@@ -1764,9 +1815,8 @@ reject recovery.
 
 ### Limits
 
-`GenerateOrderStatusReport` and mass-status collection do not trigger this recovery. It does not
-cover partial or canceled orders, replacement chains, unknown external orders, or orders reloaded
-after a restart.
+Recovery excludes bulk status and mass-status requests, orders the venue reports as partially filled or canceled,
+replacement chains, unknown external orders, and orders reloaded after a restart.
 
 Status and history reads are separate venue requests. Recovery cannot replace an execution inferred by another
 reconciliation before recovered fills apply, or repair its commission. It adds no pagination or retry loop.
@@ -2125,6 +2175,7 @@ separate weights and request limits therefore remain outside this adapter's limi
 | `book_feed`                              | `l2Book`  | Fixed book source: documented `l2Book` snapshots or the web application's compact `l2` feed.         |
 | `update_instruments_interval_mins`       | `60`      | Interval (minutes) between instrument refreshes. `0` disables periodic refresh.                      |
 | `transport_backend`                      | `Sockudo` | WebSocket transport backend.                                                                         |
+| `instrument_provider`                    | `None`    | Filters for the [instrument universe](#instrument-loading). `None` loads the full catalog.           |
 
 For `request_instrument` and `request_instruments`, `http_timeout_secs` also bounds the entire
 request, including time waiting for another instrument refresh. Failed refreshes, missing requested

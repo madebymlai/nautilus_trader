@@ -65,6 +65,16 @@ The lower-level clients and provider are Rust components.
 
 The Rust and Python testers use `LiveNode` and the public factories. Both select the demo
 environment. Replace the example instrument constants with open demo markets before running them.
+
+The data testers cover these instrument checks:
+
+- For [scoped TC-D01](../developer_guide/spec_data_testing.md#tc-d01-request-instruments), the testers
+  request and log definitions for configured `instrument_ids` that match the
+  [bulk filters](#request-filters). A complete venue inventory can exceed the
+  [page budget](#pagination-and-archived-definitions).
+- For [TC-D03](../developer_guide/spec_data_testing.md#tc-d03-load-specific-instrument), the data
+  client loads each configured market by ID into the node's cache at startup.
+
 The execution testers bypass shared pre-trade risk on a dedicated demo node; see
 [Limit-order submission](#limit-order-submission) for this limitation.
 
@@ -1025,6 +1035,10 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Connection**: `connect()` waits for the current account session and recovered protocol
   generation. Node startup reconciliation must also finish before order flow. A failed data or execution
   connection aborts node startup; the startup error names the failed client without provider error text.
+- During **cold startup**, recovery compares the balance for the configured subaccount and shard
+  with the latest startup fill in completed REST recovery snapshots. A balance timestamp in an
+  earlier second triggers a retry within `ws_timeout_secs`. Recovery accepts a same-second
+  timestamp because the venue timestamp cannot establish posting order within a second.
 - **Context errors**: `KALSHI_ORDER_CONTEXT_REQUIRED` identifies a filled order without sufficient
   cached context. `KALSHI_OPENING_CONTEXT_REQUIRED` identifies a nonzero position without opening
   authority. The adapter logs each code with its recovery action. Restore complete cached orders

@@ -121,6 +121,7 @@ use super::{
     },
     submission::{SubmissionRecoveryExhausted, SubmissionRecoveryPolicy, SubmissionRecoverySource},
 };
+use crate::dispatch::drain_callback_batch;
 
 /// Tag for orders originating from venue (external orders).
 static TAG_VENUE: LazyLock<Ustr> = LazyLock::new(|| Ustr::from("VENUE"));
@@ -752,6 +753,11 @@ impl ExecutionManager {
     /// Publishes raw reports before cache mutation and verifies each historical fill after dispatch.
     /// Returns processed events, external orders for client registration, and diagnostics for
     /// in-scope nonzero venue positions that remain inconsistent with the cache.
+    ///
+    /// Under queued callback delivery, runs one bounded callback pass after each collected report
+    /// and each applied event, so one snapshot cannot exhaust callback storage. Settle pending
+    /// callbacks before the call and hold no cache or engine borrow across it. A callback admitted
+    /// before the call otherwise runs between the steps of a correction.
     pub fn reconcile_execution_mass_status(
         &mut self,
         mass_status: &ExecutionMassStatus,
@@ -824,6 +830,17 @@ impl ExecutionManager {
             order_venue_ids.as_ref(),
             &mut adjusted_reports,
         );
+        let bounded_order_only_ids = self.order_only_ids(
+            mass_status,
+            &adjusted_reports.orders,
+            &adjusted_reports.fills,
+        );
+        self.defer_pending_cancel_history(
+            &mut adjusted_reports,
+            order_venue_ids.as_ref(),
+            &retained_fill_state,
+            &bounded_order_only_ids,
+        );
         let AdjustedReports {
             orders: adjusted_order_reports,
             fills: adjusted_fill_reports,
@@ -831,9 +848,6 @@ impl ExecutionManager {
             order_only_fill_keys,
             ..
         } = &adjusted_reports;
-
-        let bounded_order_only_ids =
-            self.order_only_ids(mass_status, adjusted_order_reports, adjusted_fill_reports);
 
         let mut events = Vec::new();
         let mut external_orders = Vec::new();
@@ -893,6 +907,18 @@ impl ExecutionManager {
                                 .unwrap_or(order)
                         })
                 });
+
+            if report.order_status == OrderStatus::PendingCancel
+                && order
+                    .as_ref()
+                    .and_then(|order| order.account_id())
+                    .is_some_and(|account_id| account_id != report.account_id)
+            {
+                log::warn!(
+                    "Skipping pending cancel for a cached order from another account: {report}"
+                );
+                continue;
+            }
 
             let order_client = order
                 .as_ref()
@@ -962,7 +988,10 @@ impl ExecutionManager {
 
                 let order_fills: Vec<&FillReport> = fill_reports
                     .get(&report.venue_order_id)
-                    .map_or_default(|f| f.iter().collect());
+                    .into_iter()
+                    .flatten()
+                    .filter(|fill| pending_cancel_fill_matches_account(report, fill))
+                    .collect();
                 let engine_ref = exec_engine.borrow();
                 let commission_client = engine_ref.get_client(&mass_status.client_id);
 
@@ -1009,6 +1038,7 @@ impl ExecutionManager {
                     .iter()
                     .filter_map(|id| fill_reports.get(id))
                     .flatten()
+                    .filter(|fill| pending_cancel_fill_matches_account(report, fill))
                     .collect();
                 let engine_ref = exec_engine.borrow();
                 let commission_client = engine_ref.get_client(&mass_status.client_id);
@@ -1065,6 +1095,8 @@ impl ExecutionManager {
 
                 orders_projected.insert(order.client_order_id(), order);
             }
+
+            Self::drain_step_callbacks();
         }
 
         // Process orphan fills (fills without matching order reports)
@@ -1200,6 +1232,8 @@ impl ExecutionManager {
                 );
                 dropped_fill_groups.push((*venue_order_id, first_fill.instrument_id, fills.len()));
             }
+
+            Self::drain_step_callbacks();
         }
 
         Self::mark_lifecycle_replacements(&mut events, &adjusted_reports.lifecycle_replacements);
@@ -1215,6 +1249,7 @@ impl ExecutionManager {
         for event in &events {
             let OrderEventAny::Filled(fill) = event else {
                 exec_engine.borrow_mut().process(event);
+                Self::drain_step_callbacks();
                 continue;
             };
 
@@ -1288,6 +1323,8 @@ impl ExecutionManager {
                     unapplied_fill_position_ids.insert(venue_position_id);
                 }
             }
+
+            Self::drain_step_callbacks();
         }
 
         let positions_created = self.apply_mass_status_positions(
@@ -1440,6 +1477,7 @@ impl ExecutionManager {
                 for event in position_events {
                     exec_engine.borrow_mut().process(&event);
                     events.push(event);
+                    Self::drain_step_callbacks();
                 }
 
                 positions_created += 1;
@@ -1447,6 +1485,12 @@ impl ExecutionManager {
         }
 
         positions_created
+    }
+
+    // Bounds the callbacks pending within one mass status; the host reports a latched failure.
+    // Call after a step's bookkeeping, with no cache or engine borrow held.
+    fn drain_step_callbacks() {
+        let _ = drain_callback_batch();
     }
 
     fn project_mass_reconciliation_fill(
@@ -5011,6 +5055,7 @@ impl ExecutionManager {
                     | OrderStatus::Expired
                     | OrderStatus::Filled
                     | OrderStatus::PartiallyFilled
+                    | OrderStatus::PendingCancel
                     | OrderStatus::Triggered
             );
 
@@ -5251,7 +5296,7 @@ impl ExecutionManager {
         if report_filled.is_zero()
             || matches!(
                 report.order_status,
-                OrderStatus::Accepted | OrderStatus::Triggered
+                OrderStatus::Accepted | OrderStatus::Triggered | OrderStatus::PendingCancel
             )
         {
             return Ok(None);
@@ -5421,6 +5466,95 @@ impl ExecutionManager {
         adjusted
     }
 
+    fn defer_pending_cancel_history(
+        &self,
+        adjusted: &mut AdjustedReports,
+        order_venue_ids: Option<&IndexMap<ClientOrderId, Vec<VenueOrderId>>>,
+        retained: &RetainedFillState,
+        bounded_order_only_ids: &IndexSet<VenueOrderId>,
+    ) {
+        let cache = self.cache.borrow();
+
+        for report in adjusted
+            .orders
+            .values()
+            .filter(|report| report.order_status == OrderStatus::PendingCancel)
+        {
+            let venue_order_ids = report.client_order_id.and_then(|client_order_id| {
+                order_venue_ids.and_then(|histories| histories.get(&client_order_id))
+            });
+
+            if venue_order_ids.is_some_and(|ids| ids.last() != Some(&report.venue_order_id)) {
+                continue;
+            }
+
+            let lifecycle_start = Self::pending_cancel_lifecycle_start(&cache, report, retained);
+
+            // A later void needs position history to reverse a trade booked during recovery
+            for id in
+                venue_order_ids.map_or(std::slice::from_ref(&report.venue_order_id), Vec::as_slice)
+            {
+                if let Some(fills) = adjusted.fills.get_mut(id) {
+                    fills.retain(|fill| {
+                        !adjusted.order_only_ids.contains(id)
+                            && !bounded_order_only_ids.contains(id)
+                            && !adjusted.order_only_fill_keys.contains(&(
+                                fill.account_id,
+                                fill.instrument_id,
+                                fill.trade_id,
+                            ))
+                            && (fill.venue_position_id.is_some()
+                                || lifecycle_start.is_none_or(|start| fill.ts_event >= start))
+                    });
+                }
+            }
+        }
+    }
+
+    fn pending_cancel_lifecycle_start(
+        cache: &Cache,
+        report: &OrderStatusReport,
+        retained: &RetainedFillState,
+    ) -> Option<UnixNanos> {
+        if report.venue_position_id.is_some() {
+            return None;
+        }
+
+        let claim = cache.external_order_claim(&report.instrument_id);
+
+        let order = report
+            .client_order_id
+            .and_then(|id| cache.order_ref(&id))
+            .or_else(|| {
+                cache
+                    .client_order_id(&report.venue_order_id)
+                    .and_then(|id| cache.order_ref(id))
+            });
+
+        let strategy = order
+            .as_ref()
+            .map(|order| order.strategy_id())
+            .or(claim)
+            .unwrap_or_else(StrategyId::external);
+
+        let lifecycle_start = |strategy| {
+            retained
+                .netting_lifecycle_starts
+                .get(&(report.account_id, report.instrument_id, strategy))
+                .copied()
+        };
+
+        lifecycle_start(strategy).or_else(|| {
+            if claim == Some(strategy)
+                && order.is_none_or(|order| order.init_event().reconciliation)
+            {
+                lifecycle_start(StrategyId::external())
+            } else {
+                None
+            }
+        })
+    }
+
     fn applied_fill_key(&self, fill: &OrderFilled) -> Option<FillKey> {
         if fill.last_qty.is_zero() {
             return None;
@@ -5587,6 +5721,10 @@ fn inverse_accumulation_has_opposing_legs<'a>(
                     != cached_signed_qty.is_sign_negative()
             })
     })
+}
+
+fn pending_cancel_fill_matches_account(report: &OrderStatusReport, fill: &FillReport) -> bool {
+    report.order_status != OrderStatus::PendingCancel || fill.account_id == report.account_id
 }
 
 fn same_side_accumulation(cached_signed_qty: Decimal, venue_signed_qty: Decimal) -> bool {
